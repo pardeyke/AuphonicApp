@@ -6,6 +6,8 @@ struct StandardModeView: View {
     @Bindable var config: StandardModeConfig
     var presets: [AuphonicPreset]
     var fileCount: Int
+    /// Videos in the batch: they keep their container and get PCM audio
+    var videoCount: Int = 0
     var onChange: (() -> Void)?
     var onSavePreset: (() -> Void)?
 
@@ -34,6 +36,9 @@ struct StandardModeView: View {
                     )
 
                     outputCard
+                    if videoCount > 0 {
+                        videoNote
+                    }
                     ManualOptionsView(options: config.options, onChange: onChange)
                     cuttingCard
                 }
@@ -69,7 +74,27 @@ struct StandardModeView: View {
         let cut = config.cutting.isActive && config.cutting.cutMode == .applyCuts
             ? ", shortened by automatic cutting"
             : ""
-        return "\(fileCount) production\(fileCount == 1 ? "" : "s") — one per file, returned as \(format)\(cut)"
+        var text = "\(fileCount) production\(fileCount == 1 ? "" : "s") — one per file, returned as \(format)\(cut)"
+        if videoCount > 0 {
+            text += videoCount == fileCount
+                ? ". Videos: audio track only, written back as 24-bit PCM into a copy of the video"
+                : ". \(videoCount) video\(videoCount == 1 ? "" : "s"): audio track only, written back as 24-bit PCM into a copy of the video"
+        }
+        return text
+    }
+
+    /// Videos have fixed rules the pickers cannot change; say so where the
+    /// user would otherwise expect the setting to apply
+    private var videoNote: some View {
+        Label(
+            "Videos keep their container and video stream untouched. The processed audio is written back as 24-bit PCM, and automatic cutting is skipped so it stays in sync with the picture.",
+            systemImage: "film"
+        )
+        .font(.system(size: 11))
+        .foregroundStyle(.secondary)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, 4)
+        .accessibilityIdentifier("videoNote")
     }
 
     // MARK: - Automatic Cutting

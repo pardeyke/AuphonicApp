@@ -120,9 +120,12 @@ final class AppViewModel {
             defer { loadsInFlight -= 1 }
 
             // Folder expansion and metadata reads are file I/O; keep them off the main actor
-            let (attempted, scanned) = await Task.detached(priority: .userInitiated) {
+            let (attempted, scanned, skippedVideos) = await Task.detached(priority: .userInitiated) {
                 let audioURLs = Self.collectAudioURLs(from: urls, mode: mode).filter { !known.contains($0) }
-                return (audioURLs.count, audioURLs.compactMap { BatchFile(url: $0) })
+                let files = audioURLs.compactMap { BatchFile(url: $0) }
+                let loadedURLs = Set(files.map(\.url))
+                let skippedVideos = audioURLs.contains { !loadedURLs.contains($0) && VideoContainer.isVideoFile($0) }
+                return (audioURLs.count, files, skippedVideos)
             }.value
 
             // The batch may have changed while scanning: another load can
@@ -142,7 +145,8 @@ final class AppViewModel {
             }
 
             if loaded.count < attempted {
-                showAlert("\(attempted - loaded.count) file(s) could not be read and were skipped.")
+                let hint = skippedVideos ? " Videos need an audio track." : ""
+                showAlert("\(attempted - loaded.count) file(s) could not be read and were skipped.\(hint)")
             }
         }
     }

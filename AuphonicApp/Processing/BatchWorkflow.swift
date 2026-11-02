@@ -279,6 +279,9 @@ final class BatchWorkflow {
     /// One production per file: the file is uploaded as it is, Auphonic
     /// processes it and returns it in the configured output format, which is
     /// saved into the destination folder under the original base name.
+    ///
+    /// Videos upload only their audio track and get the processed audio
+    /// written back into a remuxed copy of the video (`VideoContainer`).
     private func processFileDirect(_ file: BatchFile, config: StandardModeConfig, destination: URL) async throws {
         file.status = .processing("Preparing…")
         file.progress = 0
@@ -287,7 +290,13 @@ final class BatchWorkflow {
         let source = file.url
         let needsTrim = maxUploadDuration.map { file.duration > $0 } ?? false
         var uploadFile = source
-        if needsTrim {
+        if file.isVideo {
+            file.status = .processing("Extracting audio…")
+            uploadFile = try await VideoContainer.extractAudio(
+                from: source,
+                maxDuration: needsTrim ? maxUploadDuration : nil
+            )
+        } else if needsTrim {
             let channels = Array(1...file.channelCount)
             let isFloat = file.isFloat
             let bitDepth = file.bitDepth
@@ -333,13 +342,22 @@ final class BatchWorkflow {
         }
         defer { try? FileManager.default.removeItem(at: downloaded) }
 
-        // With a preset in charge the format is only known from what the API
-        // actually sent; fall back to the source extension after that
         file.status = .processing("Writing output…")
-        let ext = config.outputFileExtension(for: file)
-            ?? (downloaded.pathExtension.isEmpty ? source.pathExtension : downloaded.pathExtension)
-        let outputURL = Self.resolveOutputURL(for: source, destination: destination, preferredExtension: ext)
-        try FileManager.default.copyItem(at: downloaded, to: outputURL)
+        let outputURL: URL
+        if file.isVideo {
+            // The video keeps its container; the processed audio replaces its audio track
+            outputURL = Self.resolveOutputURL(for: source, destination: destination)
+            try await VideoContainer.replaceAudio(in: source, with: downloaded, output: outputURL) { progress in
+                Task { @MainActor in file.progress = 0.95 + 0.05 * progress }
+            }
+        } else {
+            // With a preset in charge the format is only known from what the API
+            // actually sent; fall back to the source extension after that
+            let ext = config.outputFileExtension(for: file)
+                ?? (downloaded.pathExtension.isEmpty ? source.pathExtension : downloaded.pathExtension)
+            outputURL = Self.resolveOutputURL(for: source, destination: destination, preferredExtension: ext)
+            try FileManager.default.copyItem(at: downloaded, to: outputURL)
+        }
 
         if config.writeSettingsJson {
             var payload = settings

@@ -427,7 +427,8 @@ struct CollectAudioURLsTests {
         #expect(Set(collected.map(\.lastPathComponent)) == ["a.WAV", "b.wav", loose.lastPathComponent])
     }
 
-    /// Everything Core Audio can decode is collected, not just WAV
+    /// Everything Core Audio can decode is collected, not just WAV — and
+    /// videos, whose audio track Standard mode processes
     @Test func collectsAllAudioFormats() throws {
         let root = FileManager.default.temporaryDirectory
             .appendingPathComponent("auphonic_formats_\(UUID().uuidString)")
@@ -435,8 +436,8 @@ struct CollectAudioURLsTests {
         defer { try? FileManager.default.removeItem(at: root) }
 
         let audioNames = ["take.wav", "take.aif", "take.aiff", "take.caf",
-                          "take.mp3", "take.m4a", "take.flac", "take.aac"]
-        let ignoredNames = ["notes.txt", "sheet.pdf", "clip.mov", "art.png"]
+                          "take.mp3", "take.m4a", "take.flac", "take.aac", "clip.mov", "clip.mp4"]
+        let ignoredNames = ["notes.txt", "sheet.pdf", "clip.mkv", "art.png"]
         for name in audioNames + ignoredNames {
             try Data([1]).write(to: root.appendingPathComponent(name))
         }

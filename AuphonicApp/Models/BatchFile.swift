@@ -29,14 +29,20 @@ final class BatchFile: Identifiable {
     let timeReference: UInt64       // bext TimeReference (samples since midnight), 0 if absent
     let hasTimecode: Bool
     let isRF64: Bool
+    /// QuickTime/MPEG-4 video (Standard mode only): its audio track is
+    /// processed and written back into a remuxed copy of the video
+    let isVideo: Bool
 
     var status: BatchFileStatus = .pending
     var progress: Double = 0        // 0-1 while processing
 
+    /// Fails for anything Core Audio cannot open — including a video without
+    /// an audio track
     nonisolated init?(url: URL) {
         guard let audioFile = try? AVAudioFile(forReading: url) else { return nil }
 
         self.url = url
+        self.isVideo = VideoContainer.isVideoFile(url)
         self.channelCount = Int(audioFile.fileFormat.channelCount)
         self.formatID = audioFile.fileFormat.streamDescription.pointee.mFormatID
         self.fileSize = (try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0

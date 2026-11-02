@@ -199,6 +199,7 @@ struct ContentView: View {
                 config: viewModel.standardConfig,
                 presets: viewModel.presets,
                 fileCount: viewModel.batchFiles.count,
+                videoCount: viewModel.batchFiles.filter(\.isVideo).count,
                 onChange: { viewModel.standardConfig.presetModified = true },
                 onSavePreset: { viewModel.showingSavePreset = true }
             )

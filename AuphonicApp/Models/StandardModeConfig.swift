@@ -38,22 +38,37 @@ final class StandardModeConfig {
         options.outputFormat
     }
 
+    /// Audio format written back into videos. The picker does not apply to
+    /// them: the processed audio goes into a copy of the video as PCM, which
+    /// is the only format that lands sample-exact in the container (see
+    /// `VideoContainer`), and Auphonic is asked for it regardless of preset.
+    static let videoAudioFormat: OutputFormat = .wav24
+
     /// Format Auphonic is asked for when processing `file`. Auphonic has no
     /// "same as input" audio format and will not start a production without
     /// `output_files`, so "Keep Format" is resolved from the file's own codec
     /// and bit depth. `nil` when an unmodified preset is in charge: its own
-    /// output files stay authoritative then.
+    /// output files stay authoritative then. Videos always get
+    /// `videoAudioFormat`.
     func outputFormat(for file: BatchFile) -> OutputFormat? {
+        if file.isVideo { return Self.videoAudioFormat }
         if outputFormat != .keep { return outputFormat }
         guard presetUuidForProduction.isEmpty else { return nil }
         return OutputFormat.matching(formatID: file.formatID, bitDepth: file.bitDepth, isFloat: file.isFloat)
     }
 
     /// Request settings for one file: `productionSettings` plus the resolved
-    /// output file where "Keep Format" would otherwise send none.
+    /// output file where "Keep Format" would otherwise send none. Videos
+    /// always request PCM and never cut: cutting would shorten the audio and
+    /// pull it out of sync with the picture.
     func productionSettings(for file: BatchFile) -> [String: Any] {
         var settings = productionSettings
-        if outputFormat == .keep, let format = outputFormat(for: file) {
+        if file.isVideo {
+            settings["output_files"] = [["format": Self.videoAudioFormat.rawValue]]
+            var algorithms = (settings["algorithms"] as? [String: Any]) ?? [:]
+            CuttingOptions.disableAll(in: &algorithms)
+            settings["algorithms"] = algorithms
+        } else if outputFormat == .keep, let format = outputFormat(for: file) {
             var outputFile: [String: Any] = ["format": format.rawValue]
             if let bitrate = format.bitrate(matchingBytes: file.fileSize, duration: file.duration) {
                 outputFile["bitrate"] = "\(bitrate)"
@@ -65,6 +80,7 @@ final class StandardModeConfig {
 
     /// Extension of the file Auphonic will return for `file`; `nil` when a
     /// preset decides the format, so the caller has to look at what arrived.
+    /// Videos keep their own container, so this is the audio's extension only.
     func outputFileExtension(for file: BatchFile) -> String? {
         outputFormat(for: file)?.fileExtension
     }

@@ -345,14 +345,15 @@ struct AudioFileTypesTests {
 
     @Test func acceptsEverythingCoreAudioDecodes() {
         let accepted = ["take.wav", "take.WAV", "take.bwf", "take.aif", "take.aiff",
-                        "take.caf", "take.mp3", "take.m4a", "take.aac", "take.flac"]
+                        "take.caf", "take.mp3", "take.m4a", "take.aac", "take.flac",
+                        "clip.mov", "clip.MOV", "clip.mp4", "clip.m4v"]      // videos: audio track in, remux out
         for name in accepted {
             #expect(AudioFileTypes.isAudioFile(URL(fileURLWithPath: "/tmp/\(name)")), "\(name) should be accepted")
         }
     }
 
     @Test func rejectsNonAudio() {
-        for name in ["notes.txt", "sheet.pdf", "art.png", "clip.mov", "archive.zip"] {
+        for name in ["notes.txt", "sheet.pdf", "art.png", "clip.mkv", "clip.avi", "archive.zip"] {
             #expect(AudioFileTypes.isAudioFile(URL(fileURLWithPath: "/tmp/\(name)")) == false, "\(name) should be rejected")
         }
     }

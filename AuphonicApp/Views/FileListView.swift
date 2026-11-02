@@ -215,11 +215,29 @@ struct FileListView: View {
             .onTapGesture {
                 viewModel.selectFile(file)
             }
+            .contextMenu {
+                Button("Open in Finder") {
+                    NSWorkspace.shared.activateFileViewerSelecting([file.url])
+                }
+                Button("Open Processed in Finder") {
+                    if let output = Self.processedOutput(of: file) {
+                        NSWorkspace.shared.activateFileViewerSelecting([output])
+                    }
+                }
+                .disabled(Self.processedOutput(of: file) == nil)
+            }
             // Anchor for ScrollViewReader when the keyboard moves the selection
             .id(file.id)
             .accessibilityElement(children: .contain)
             .accessibilityIdentifier("file.\(Self.rowName(file))")
             .accessibilityAddTraits(isSelected ? .isSelected : [])
+    }
+
+    /// The processed output of a finished file, if it is still on disk
+    private static func processedOutput(of file: BatchFile) -> URL? {
+        guard case .done(let output) = file.status,
+              FileManager.default.fileExists(atPath: output.path) else { return nil }
+        return output
     }
 
     /// Row name used in accessibility identifiers: the file's base name
@@ -363,7 +381,10 @@ struct FileListView: View {
                         .lineLimit(1)
                         .accessibilityIdentifier("file.status")
                 case .pending:
-                    Text("\(file.timecodeString) · \(file.channelCount)ch · \(file.bitDepth)\(file.isFloat ? "f" : "")bit · \(DurationText.clock(file.duration))")
+                    // Videos show their kind where audio files show the bit depth;
+                    // the bit depth of a compressed video track means nothing to the user
+                    let format = file.isVideo ? "video" : "\(file.bitDepth)\(file.isFloat ? "f" : "")bit"
+                    Text("\(file.timecodeString) · \(file.channelCount)ch · \(format) · \(DurationText.clock(file.duration))")
                         .font(infoFont)
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
