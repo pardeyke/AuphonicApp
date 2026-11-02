@@ -125,13 +125,23 @@ struct ContentView: View {
         .onAppear {
             guard spaceBarMonitor == nil else { return }
             spaceBarMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
+                let responder = NSApp.keyWindow?.firstResponder
                 // Space bar, not in a text field
-                if event.keyCode == 49,
-                   !(NSApp.keyWindow?.firstResponder is NSTextView) {
+                if event.keyCode == 49, !(responder is NSTextView) {
                     if viewModel.audioPlayer.hasOriginal {
                         viewModel.audioPlayer.togglePlayPause()
                         return nil // consume the event
                     }
+                }
+                // Up/down arrows step through the sidebar — unless a text field
+                // or a control such as a slider or popup is using them
+                let isArrowKey = event.keyCode == 125 || event.keyCode == 126
+                if isArrowKey,
+                   event.modifierFlags.intersection(.deviceIndependentFlagsMask).isEmpty,
+                   !(responder is NSTextView), !(responder is NSControl),
+                   !viewModel.batchFiles.isEmpty {
+                    viewModel.selectAdjacentFile(offset: event.keyCode == 125 ? 1 : -1)
+                    return nil
                 }
                 return event
             }

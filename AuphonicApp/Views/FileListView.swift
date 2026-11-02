@@ -121,53 +121,81 @@ struct FileListView: View {
     /// list headers paint their own opaque backing and separators, which
     /// prevents rows from scrolling behind the translucent glass bubble.
     private var groupedList: some View {
-        ScrollView {
-            // One glass layer for all group bubbles
-            GlassEffectContainer(spacing: GlassSpacing.chips) {
-                LazyVStack(spacing: 0, pinnedViews: [.sectionHeaders]) {
-                    ForEach(Array(viewModel.groups.enumerated()), id: \.element.id) { groupIndex, group in
-                        Section {
-                            if !collapsedGroupIDs.contains(group.id) {
-                                ForEach(Array(group.files.enumerated()), id: \.element.id) { index, file in
-                                    fileRowContainer(file)
-                                        // The gap to the next group hangs off the
-                                        // last row, so collapsed groups sit flush
-                                        .padding(.bottom, index == group.files.count - 1 ? 10 : 0)
+        ScrollViewReader { proxy in
+            ScrollView {
+                // One glass layer for all group bubbles
+                GlassEffectContainer(spacing: GlassSpacing.chips) {
+                    LazyVStack(spacing: 0, pinnedViews: [.sectionHeaders]) {
+                        ForEach(Array(viewModel.groups.enumerated()), id: \.element.id) { groupIndex, group in
+                            Section {
+                                if !collapsedGroupIDs.contains(group.id) {
+                                    ForEach(Array(group.files.enumerated()), id: \.element.id) { index, file in
+                                        fileRowContainer(file)
+                                            // The gap to the next group hangs off the
+                                            // last row, so collapsed groups sit flush
+                                            .padding(.bottom, index == group.files.count - 1 ? 10 : 0)
+                                    }
                                 }
+                            } header: {
+                                groupHeaderRow(group)
+                                    .accessibilityElement(children: .contain)
+                                    .accessibilityIdentifier("group.\(groupIndex + 1)")
+                                    .padding(.horizontal, 8)
+                                    .contentShape(Rectangle())
+                                    .onTapGesture {
+                                        // Clicking an inactive group makes it the
+                                        // configured one by selecting its first take
+                                        guard viewModel.selectedGroupID != group.id,
+                                              let first = group.files.first else { return }
+                                        viewModel.selectFile(first)
+                                    }
                             }
-                        } header: {
-                            groupHeaderRow(group)
-                                .accessibilityElement(children: .contain)
-                                .accessibilityIdentifier("group.\(groupIndex + 1)")
-                                .padding(.horizontal, 8)
-                                .contentShape(Rectangle())
-                                .onTapGesture {
-                                    // Clicking an inactive group makes it the
-                                    // configured one by selecting its first take
-                                    guard viewModel.selectedGroupID != group.id,
-                                          let first = group.files.first else { return }
-                                    viewModel.selectFile(first)
-                                }
                         }
                     }
+                    .padding(.top, 4)
                 }
-                .padding(.top, 4)
+            }
+            .scrollContentBackground(.hidden)
+            .onChange(of: viewModel.selectedFileID) { _, newID in
+                revealSelectedRow(newID, in: proxy)
             }
         }
-        .scrollContentBackground(.hidden)
     }
 
     /// Plain list of takes for Standard mode
     private var flatList: some View {
-        ScrollView {
-            LazyVStack(spacing: 0) {
-                ForEach(viewModel.batchFiles) { file in
-                    fileRowContainer(file)
+        ScrollViewReader { proxy in
+            ScrollView {
+                LazyVStack(spacing: 0) {
+                    ForEach(viewModel.batchFiles) { file in
+                        fileRowContainer(file)
+                    }
                 }
+                .padding(.top, 4)
             }
-            .padding(.top, 4)
+            .scrollContentBackground(.hidden)
+            .onChange(of: viewModel.selectedFileID) { _, newID in
+                revealSelectedRow(newID, in: proxy)
+            }
         }
-        .scrollContentBackground(.hidden)
+    }
+
+    /// Keeps a keyboard-selected row visible: expands its group if that is
+    /// collapsed and scrolls the row into view
+    private func revealSelectedRow(_ fileID: UUID?, in proxy: ScrollViewProxy) {
+        guard let fileID else { return }
+        if let group = viewModel.groups.first(where: { g in g.files.contains { $0.id == fileID } }),
+           collapsedGroupIDs.contains(group.id) {
+            withAnimation(.easeInOut(duration: 0.15)) {
+                collapsedGroupIDs.remove(group.id)
+            }
+        }
+        // Let a freshly expanded group lay out before scrolling to the row
+        DispatchQueue.main.async {
+            withAnimation(.easeInOut(duration: 0.15)) {
+                proxy.scrollTo(fileID, anchor: nil)
+            }
+        }
     }
 
     private func fileRowContainer(_ file: BatchFile) -> some View {
@@ -187,6 +215,8 @@ struct FileListView: View {
             .onTapGesture {
                 viewModel.selectFile(file)
             }
+            // Anchor for ScrollViewReader when the keyboard moves the selection
+            .id(file.id)
             .accessibilityElement(children: .contain)
             .accessibilityIdentifier("file.\(Self.rowName(file))")
             .accessibilityAddTraits(isSelected ? .isSelected : [])

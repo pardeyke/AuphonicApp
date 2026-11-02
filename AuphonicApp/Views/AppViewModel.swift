@@ -240,6 +240,27 @@ final class AppViewModel {
         }
     }
 
+    /// Files in the order the sidebar shows them: grouped by timecode in
+    /// Mix Preparation, as added in Standard mode
+    var filesInDisplayOrder: [BatchFile] {
+        mode == .mixPreparation ? groups.flatMap(\.files) : batchFiles
+    }
+
+    /// Keyboard navigation: moves the selection `offset` rows up (negative)
+    /// or down (positive), clamped to the ends of the list. With nothing
+    /// selected, the first row is selected.
+    func selectAdjacentFile(offset: Int) {
+        let files = filesInDisplayOrder
+        guard !files.isEmpty else { return }
+        guard let current = files.firstIndex(where: { $0.id == selectedFileID }) else {
+            selectFile(files[0])
+            return
+        }
+        let target = min(max(current + offset, 0), files.count - 1)
+        guard target != current else { return }
+        selectFile(files[target])
+    }
+
     func selectFile(_ file: BatchFile) {
         selectedFileID = file.id
         if let group = groups.first(where: { g in g.files.contains { $0.id == file.id } }) {
