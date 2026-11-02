@@ -187,7 +187,7 @@ struct FileListView: View {
         if let group = viewModel.groups.first(where: { g in g.files.contains { $0.id == fileID } }),
            collapsedGroupIDs.contains(group.id) {
             withAnimation(.easeInOut(duration: 0.15)) {
-                collapsedGroupIDs.remove(group.id)
+                _ = collapsedGroupIDs.remove(group.id)
             }
         }
         // Let a freshly expanded group lay out before scrolling to the row
