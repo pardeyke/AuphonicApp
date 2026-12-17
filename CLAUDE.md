@@ -48,6 +48,13 @@ MVVM pattern with a service layer:
   - *Standard mode* (`processFileDirect`): upload the file as it is → poll → download → save under the original base name with the chosen format's extension
   - *Mix Preparation*: extract channels (chunked, format-preserving) → *singletrack*: one production per channel (max 3 concurrent) / *multitrack*: one production with all tracks, unzip the tracks archive and map files back to channels → `ChannelReplacer` writes the output into the chosen destination folder under the original file name
 
+### Unreliable connections
+
+- Every API step of `BatchWorkflow` runs through `retrying(_:file:operation:)`; `NetworkRetry` decides which errors are temporary (connection errors: 20 attempts, HTTP 408/425/429/5xx: 6, everything else final). New API calls in the workflow belong in there too.
+- After a connection error the workflow waits, without a limit, until `AuphonicAPI.isReachable()` succeeds. It asks the server instead of `NWPathMonitor`, because behind a hotspot the Mac stays "connected" while the phone has no reception.
+- Uploads always restart from zero (Auphonic has no resumable upload); `UploadMonitor` gives up on one that moves no data for 60 s. Downloads resume: the client keeps URLSession resume data per download URL. Auphonic redirects downloads to Cloudflare R2, which supports ranges.
+- A repeated start first checks the production's status, so a lost answer never starts (and bills) a production twice. Observed states: created 9, uploaded 10, started 1.
+
 ## Key Patterns
 
 - Modern Swift concurrency (async/await) throughout
@@ -59,6 +66,16 @@ MVVM pattern with a service layer:
 ## Tests
 
 Test files in `AuphonicAppTests/` covering the API client, models, channel packing (`ChannelConfigTests`), grouping/extraction/replacement round trips with generated WAVs (`BatchProcessingTests`), WAV chunk handling, settings, formats, credits, and the offline Auphonic simulation (`SimulatedAuphonicAPITests`). Uses `@testable import AuphonicApp`. Real sample recordings live in `Testfiles/` (untracked).
+
+### Live network tests (`LiveNetworkTests`)
+
+Run the real client and workflow against the real API while `Tools/chaos_proxy.py` cuts, stalls and blocks the connection (TLS stays end to end). Skipped unless requested; they use the token stored in the app, cost credits (10 productions per run) and delete their own `network-test-*` productions. Restart the proxy before every run, its scenarios count connections:
+
+```bash
+python3 Tools/chaos_proxy.py &
+TEST_RUNNER_AUPHONIC_LIVE_TESTS=1 xcodebuild -project AuphonicApp.xcodeproj -scheme AuphonicApp test \
+  -parallel-testing-enabled NO -only-testing:AuphonicAppTests/LiveNetworkTests
+```
 
 ### UI tests (`AuphonicAppUITests/`)
 

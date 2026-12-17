@@ -5,8 +5,24 @@ import os
 final class AuphonicAPIClient: AuphonicService {
     private static let logger = Logger(subsystem: "com.kpgbr.AuphonicApp", category: "api")
     private let baseURL = "https://auphonic.com/api"
-    private let session = URLSession.shared
+    private let configuration: URLSessionConfiguration
+    private let session: URLSession
     var token: String = ""
+
+    /// An upload that moves no byte for this long is given up, so it can be
+    /// retried on a new connection
+    private let stallTimeout: TimeInterval
+
+    /// Where interrupted downloads left off, by download URL. The next
+    /// `downloadFile` for the same URL continues from there.
+    @ObservationIgnored private var resumeData: [String: Data] = [:]
+
+    /// Tests pass a configuration that routes through a fault-injecting proxy
+    init(configuration: URLSessionConfiguration = .default, stallTimeout: TimeInterval = 60) {
+        self.configuration = configuration
+        self.session = URLSession(configuration: configuration)
+        self.stallTimeout = stallTimeout
+    }
 
     enum APIError: LocalizedError {
         case noToken
@@ -125,7 +141,7 @@ final class AuphonicAPIClient: AuphonicService {
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
         request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
-        request.timeoutInterval = 1800
+        request.timeoutInterval = 1800   // the stall watch below steps in much earlier
 
         let boundary = UUID().uuidString
         request.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
@@ -139,12 +155,21 @@ final class AuphonicAPIClient: AuphonicService {
             try Self.stageMultipartBody(parts, boundary: boundary, to: tempBody)
         }.value
 
-        let delegate = ProgressDelegate(onProgress: onProgress)
-        let taskSession = URLSession(configuration: .default, delegate: delegate, delegateQueue: nil)
+        // A new session per attempt: a retry must not reuse a dead connection
+        let monitor = UploadMonitor(onProgress: onProgress)
+        let taskSession = URLSession(configuration: configuration, delegate: monitor, delegateQueue: nil)
         defer { taskSession.finishTasksAndInvalidate() }
 
-        let (data, response) = try await taskSession.upload(for: request, fromFile: tempBody)
-        try validateResponse(data: data, response: response)
+        let stallTimeout = stallTimeout
+        let watch = Task.detached { await monitor.cancelWhenStalled(timeout: stallTimeout) }
+        defer { watch.cancel() }
+
+        do {
+            let (data, response) = try await taskSession.upload(for: request, fromFile: tempBody)
+            try validateResponse(data: data, response: response)
+        } catch where monitor.hasStalled {
+            throw URLError(.timedOut)
+        }
     }
 
     struct MultipartFile: Sendable {
@@ -286,16 +311,38 @@ final class AuphonicAPIClient: AuphonicService {
 
         var request = URLRequest(url: url)
         request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
-        request.timeoutInterval = 300
+        request.timeoutInterval = 60     // without any data arriving
 
         let delegate = DownloadProgressDelegate(onProgress: onProgress)
-        let downloadSession = URLSession(configuration: .default, delegate: delegate, delegateQueue: nil)
+        let downloadSession = URLSession(configuration: configuration, delegate: delegate, delegateQueue: nil)
         defer { downloadSession.finishTasksAndInvalidate() }
 
-        let (tempURL, response) = try await downloadSession.download(for: request)
-        guard let httpResponse = response as? HTTPURLResponse,
-              (200...299).contains(httpResponse.statusCode) else {
-            throw APIError.networkError("Download failed")
+        let partial = resumeData.removeValue(forKey: urlString)
+        let tempURL: URL
+        let response: URLResponse
+        do {
+            if let partial {
+                (tempURL, response) = try await downloadSession.download(resumeFrom: partial)
+            } else {
+                (tempURL, response) = try await downloadSession.download(for: request)
+            }
+        } catch {
+            if let urlError = error as? URLError, urlError.code == .cancelled { throw error }
+            let connectionLost = NetworkRetry.isConnectionError(error)
+            // No new resume data: the attempt never got going, the old is still good
+            resumeData[urlString] = (error as? URLError)?.downloadTaskResumeData
+                ?? (connectionLost ? partial : nil)
+            // Resuming itself failed (e.g. the partial file is gone): start over
+            if partial != nil, !connectionLost { throw URLError(.networkConnectionLost) }
+            throw error
+        }
+
+        let statusCode = (response as? HTTPURLResponse)?.statusCode ?? 0
+        guard (200...299).contains(statusCode) else {
+            try? FileManager.default.removeItem(at: tempURL)
+            // A partial download the server no longer accepts: start over
+            if partial != nil { throw URLError(.networkConnectionLost) }
+            throw APIError.httpError(statusCode, "Download failed (HTTP \(statusCode))")
         }
 
         let ext = url.pathExtension.isEmpty ? "wav" : url.pathExtension
@@ -304,6 +351,24 @@ final class AuphonicAPIClient: AuphonicService {
             .appendingPathExtension(ext)
         try FileManager.default.moveItem(at: tempURL, to: destFile)
         return destFile
+    }
+
+    // MARK: - Reachability
+
+    func isReachable() async -> Bool {
+        // Public, tiny and without the token; any HTTP answer will do
+        var request = URLRequest(url: URL(string: "\(baseURL)/info/production_status.json")!)
+        request.timeoutInterval = 10
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+
+        let probe = URLSession(configuration: configuration)
+        defer { probe.finishTasksAndInvalidate() }
+        guard let (_, response) = try? await probe.data(for: request),
+              response is HTTPURLResponse else { return false }
+
+        // Connections from before the outage may be dead; open new ones
+        await session.flush()
+        return true
     }
 
     // MARK: - HTTP Helpers
@@ -377,20 +442,61 @@ final class AuphonicAPIClient: AuphonicService {
     }
 }
 
-// MARK: - Progress Delegate
+// MARK: - Transfer Delegates
 
-/// URLSession calls its delegates on its own queue, so these must not be
-/// main-actor isolated; they only forward to a Sendable closure.
-nonisolated private final class ProgressDelegate: NSObject, URLSessionTaskDelegate, Sendable {
-    let onProgress: (@Sendable (Double) -> Void)?
+/// Reports upload progress and gives up on an upload that has stalled: a
+/// connection that dies silently (tunnel, change of network) produces no
+/// error by itself. URLSession calls its delegates on its own queue, so this
+/// must not be main-actor isolated.
+nonisolated private final class UploadMonitor: NSObject, URLSessionTaskDelegate, Sendable {
+    private struct State {
+        var task: URLSessionTask?
+        var lastActivity = ContinuousClock.now
+        var bytesSent: Int64 = 0
+        var bytesTotal: Int64 = 0
+        var stalled = false
+    }
+
+    private let state = OSAllocatedUnfairLock(uncheckedState: State())
+    private let onProgress: (@Sendable (Double) -> Void)?
 
     init(onProgress: (@Sendable (Double) -> Void)?) {
         self.onProgress = onProgress
     }
 
+    var hasStalled: Bool { state.withLock { $0.stalled } }
+
+    func urlSession(_ session: URLSession, didCreateTask task: URLSessionTask) {
+        state.withLockUnchecked { $0.task = task }
+    }
+
     func urlSession(_ session: URLSession, task: URLSessionTask, didSendBodyData bytesSent: Int64, totalBytesSent: Int64, totalBytesExpectedToSend: Int64) {
+        state.withLock {
+            $0.lastActivity = .now
+            $0.bytesSent = totalBytesSent
+            $0.bytesTotal = totalBytesExpectedToSend
+        }
         guard totalBytesExpectedToSend > 0 else { return }
         onProgress?(Double(totalBytesSent) / Double(totalBytesExpectedToSend))
+    }
+
+    /// Runs alongside the upload. Once the whole body is out, the server gets
+    /// extra time to store it: one second per 10 MB.
+    func cancelWhenStalled(timeout: TimeInterval) async {
+        while !Task.isCancelled {
+            try? await Task.sleep(for: .seconds(min(1, timeout / 4)))
+            let stalledTask = state.withLockUnchecked { state -> URLSessionTask? in
+                let isSent = state.bytesTotal > 0 && state.bytesSent >= state.bytesTotal
+                let allowed = timeout + (isSent ? Double(state.bytesTotal) / 10_000_000 : 0)
+                guard let task = state.task, state.lastActivity.duration(to: .now) > .seconds(allowed) else { return nil }
+                state.stalled = true
+                return task
+            }
+            if !Task.isCancelled, let stalledTask {
+                stalledTask.cancel()
+                return
+            }
+        }
     }
 }
 

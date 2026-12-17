@@ -324,6 +324,8 @@ final class SimulatedAuphonicAPI: AuphonicService {
         log("delete", ["uuid": uuid])
     }
 
+    func isReachable() async -> Bool { true }
+
     // MARK: - Rendering
 
     private struct RenderedOutput: Sendable {
