@@ -291,8 +291,11 @@ struct BatchWorkflowTests {
         scene.api.midUpload = { seen.append((first.progress + second.progress, workflow.overallProgress)) }
         let config = StandardModeConfig()
         config.options.levelerEnabled = true
+        var finished: [String] = []
+        workflow.onFileDone = { finished.append($0.fileName) }
         workflow.start(files: [first, second], config: config, destination: scene.destination)
         await scene.waitUntilFinished()
+        #expect(finished == ["a.wav", "b.wav"])
         #expect(seen.count == 2)
         if seen.count == 2 {
             #expect(abs(seen[0].file - 0.15) < 0.001)

@@ -39,11 +39,11 @@ final class AudioPlayerService {
     private(set) var waveformCacheA: [Int: [Float]] = [:]
     private(set) var waveformCacheB: [Int: [Float]] = [:]
 
-    // Mixer state per slot: 1-based channel numbers
-    private(set) var mutedChannelsA: Set<Int> = []
-    private(set) var mutedChannelsB: Set<Int> = []
-    private(set) var soloedChannelsA: Set<Int> = []
-    private(set) var soloedChannelsB: Set<Int> = []
+    // Mixer state, 1-based channel numbers. Mute and solo are shared by
+    // both slots, so an A/B switch compares the same channels of the
+    // original and the processed file.
+    private(set) var mutedChannels: Set<Int> = []
+    private(set) var soloedChannels: Set<Int> = []
 
     private(set) var channelCountA: Int = 0
     private(set) var channelCountB: Int = 0
@@ -79,8 +79,8 @@ final class AudioPlayerService {
 
     func loadOriginal(url: URL) {
         stop()
-        mutedChannelsA = []
-        soloedChannelsA = []
+        mutedChannels = []
+        soloedChannels = []
         startTimecodeSamples = nil
         timecodeRate = nil
         do {
@@ -102,11 +102,15 @@ final class AudioPlayerService {
         }
     }
 
+    /// Loads the processed file next to the original. A running playback of
+    /// the original carries on; mute and solo stay as they are.
     func loadProcessed(url: URL) {
-        mutedChannelsB = []
-        soloedChannelsB = []
         do {
             let file = try AVAudioFile(forReading: url)
+            // Connecting a new sample rate stops the engine
+            let resume = isPlaying && connectedRateB != file.processingFormat.sampleRate
+            if resume { pause() }
+            defer { if resume { play() } }
             audioFileB = file
             hasProcessed = true
             channelCountB = Int(file.processingFormat.channelCount)
@@ -156,8 +160,6 @@ final class AudioPlayerService {
         processedWaveform = []
         waveformCacheB = [:]
         channelCountB = 0
-        mutedChannelsB = []
-        soloedChannelsB = []
         trackNamesB = []
     }
 
@@ -398,50 +400,39 @@ final class AudioPlayerService {
 
     // MARK: - Channel Mixer (mute / solo, applied without a gap)
 
-    /// A channel is heard when it isn't muted and — if anything is soloed in
-    /// its slot — it is one of the soloed channels.
+    /// A channel is heard when it isn't muted and — if anything is soloed —
+    /// it is one of the soloed channels. Soloed channels a slot does not
+    /// have (a mono result of a multichannel file) don't silence it.
     func isChannelAudible(slot: Slot, channel: Int) -> Bool {
-        let muted = slot == .original ? mutedChannelsA : mutedChannelsB
-        let soloed = slot == .original ? soloedChannelsA : soloedChannelsB
+        let muted = mutedChannels
+        let count = slot == .original ? channelCountA : channelCountB
+        let soloed = soloedChannels.filter { $0 <= count }
         if muted.contains(channel) { return false }
         return soloed.isEmpty || soloed.contains(channel)
     }
 
     func isChannelMuted(slot: Slot, channel: Int) -> Bool {
-        (slot == .original ? mutedChannelsA : mutedChannelsB).contains(channel)
+        mutedChannels.contains(channel)
     }
 
     func isChannelSoloed(slot: Slot, channel: Int) -> Bool {
-        (slot == .original ? soloedChannelsA : soloedChannelsB).contains(channel)
+        soloedChannels.contains(channel)
     }
 
     func toggleMute(slot: Slot, channel: Int) {
-        if slot == .original {
-            mutedChannelsA.formSymmetricDifference([channel])
-        } else {
-            mutedChannelsB.formSymmetricDifference([channel])
-        }
-        restreamIfPlaying(slot: slot)
+        mutedChannels.formSymmetricDifference([channel])
+        restreamIfPlaying(slot: activeSlot)
     }
 
     func toggleSolo(slot: Slot, channel: Int) {
-        if slot == .original {
-            soloedChannelsA.formSymmetricDifference([channel])
-        } else {
-            soloedChannelsB.formSymmetricDifference([channel])
-        }
-        restreamIfPlaying(slot: slot)
+        soloedChannels.formSymmetricDifference([channel])
+        restreamIfPlaying(slot: activeSlot)
     }
 
     func clearMixerState(slot: Slot) {
-        if slot == .original {
-            mutedChannelsA = []
-            soloedChannelsA = []
-        } else {
-            mutedChannelsB = []
-            soloedChannelsB = []
-        }
-        restreamIfPlaying(slot: slot)
+        mutedChannels = []
+        soloedChannels = []
+        restreamIfPlaying(slot: activeSlot)
     }
 
     /// Per-channel peak waveform (1-based; 0 = summed overview)

@@ -27,6 +27,9 @@ final class BatchWorkflow {
         return min(1, (Double(completedCount) + current) / Double(totalCount))
     }
 
+    /// Called for every file whose output has been written
+    var onFileDone: ((BatchFile) -> Void)?
+
     /// The file being processed right now
     private var currentFile: BatchFile?
 
@@ -230,6 +233,7 @@ final class BatchWorkflow {
 
             currentFile = nil
             completedCount += 1
+            if case .done = file.status { onFileDone?(file) }
         }
 
         if Task.isCancelled {

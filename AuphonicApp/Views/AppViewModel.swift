@@ -352,6 +352,13 @@ final class AppViewModel {
 
         let wf = makeWorkflow()
         workflow = wf
+        // The take being looked at gets its Original/Processed switch the
+        // moment its output exists, without interrupting the playback
+        wf.onFileDone = { [weak self] file in
+            guard let self, file.id == self.selectedFileID, case .done(let output) = file.status,
+                  FileManager.default.fileExists(atPath: output.path) else { return }
+            self.audioPlayer.loadProcessed(url: output)
+        }
 
         let finished: () -> Void = { [weak self] in
             Task { await self?.refreshCredits() }
