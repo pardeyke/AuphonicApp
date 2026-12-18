@@ -53,6 +53,7 @@ MVVM pattern with a service layer:
 - Every API step of `BatchWorkflow` runs through `retrying(_:file:operation:)`; `NetworkRetry` decides which errors are temporary (connection errors: 20 attempts, HTTP 408/425/429/5xx: 6, everything else final). New API calls in the workflow belong in there too.
 - After a connection error the workflow waits, without a limit, until `AuphonicAPI.isReachable()` succeeds. It asks the server instead of `NWPathMonitor`, because behind a hotspot the Mac stays "connected" while the phone has no reception.
 - Uploads always restart from zero (Auphonic has no resumable upload); `UploadMonitor` gives up on one that moves no data for 60 s. Downloads resume: the client keeps URLSession resume data per download URL. Auphonic redirects downloads to Cloudflare R2, which supports ranges.
+- **Upload format** (`SettingsManager.uploadFormat`, Settings ▸ Upload, default FLAC): `UploadCompressor` packs uncompressed uploads as FLAC with Core Audio's encoder, in all three paths (whole file, per channel, multitrack tracks named `<trackId>.flac`). 16/24-bit is bit-exact, 32-bit float becomes 24-bit (error below -144 dBFS; Auphonic returns 24-bit at most). FLAC clips above full scale, so a file with peaks over 0 dBFS, like anything else that cannot be converted, is uploaded unchanged. Measured on the `Testfiles/` channels: 38 % of the float WAV size; Auphonic's result differs from a WAV upload by -105 dB, about its own run-to-run variation. Only the upload changes, never the requested output or what is written to disk. UI tests run with `.original`.
 - A repeated start first checks the production's status, so a lost answer never starts (and bills) a production twice. Observed states: created 9, uploaded 10, started 1.
 
 ## Key Patterns
@@ -69,7 +70,7 @@ Test files in `AuphonicAppTests/` covering the API client, models, channel packi
 
 ### Live network tests (`LiveNetworkTests`)
 
-Run the real client and workflow against the real API while `Tools/chaos_proxy.py` cuts, stalls and blocks the connection (TLS stays end to end). Skipped unless requested; they use the token stored in the app, cost credits (10 productions per run) and delete their own `network-test-*` productions. Restart the proxy before every run, its scenarios count connections:
+Run the real client and workflow against the real API while `Tools/chaos_proxy.py` cuts, stalls and blocks the connection (TLS stays end to end). Skipped unless requested; they use the token stored in the app, cost credits (11 productions per run) and delete their own `network-test-*` productions. Restart the proxy before every run, its scenarios count connections:
 
 ```bash
 python3 Tools/chaos_proxy.py &

@@ -32,6 +32,9 @@ final class BatchWorkflow {
     /// output has been written successfully (failed files keep theirs)
     var deleteProductionsAfterDownload = false
 
+    /// Whether uncompressed audio is packed as FLAC for the upload
+    var uploadFormat: UploadFormat = .original
+
     /// Temp files of the file currently being processed. Jobs register them
     /// the moment they exist: a task group drops the results of children
     /// that finished after a sibling threw, so returning temp URLs through
@@ -210,6 +213,24 @@ final class BatchWorkflow {
             title: Task.isCancelled ? "Batch Cancelled" : (failures == 0 ? "Batch Complete" : "Batch Finished with Errors"),
             body: statusText
         )
+    }
+
+    // MARK: - Upload Format
+
+    /// The FLAC copy to upload instead of `url`, or `nil` when `url` itself
+    /// goes out: by setting, or because `UploadCompressor` leaves the file
+    /// alone. A file that cannot be converted is never a reason to fail.
+    private func flacForUpload(_ url: URL, named name: String? = nil) async throws -> URL? {
+        guard uploadFormat == .flac else { return nil }
+        let encoding = Task.detached(priority: .userInitiated) {
+            try? UploadCompressor.flacCopy(of: url, named: name)
+        }
+        let copy = await withTaskCancellationHandler { await encoding.value } onCancel: { encoding.cancel() }
+        if Task.isCancelled {
+            if let copy { UploadCompressor.remove(copy) }
+            throw CancellationError()
+        }
+        return copy
     }
 
     // MARK: - Retrying
@@ -398,6 +419,10 @@ final class BatchWorkflow {
             }
         }
 
+        file.status = .processing("Preparing…")
+        let flacUpload = try await flacForUpload(uploadFile, named: source.deletingPathExtension().lastPathComponent)
+        defer { if let flacUpload { UploadCompressor.remove(flacUpload) } }
+
         try Task.checkCancellation()
         let title = source.deletingPathExtension().lastPathComponent
         let settings = config.productionSettings(for: file)
@@ -410,7 +435,7 @@ final class BatchWorkflow {
         }
 
         try await retrying("Uploading…", file: file) {
-            try await apiClient.uploadFile(productionUuid: uuid, file: uploadFile) { progress in
+            try await apiClient.uploadFile(productionUuid: uuid, file: flacUpload ?? uploadFile) { progress in
                 Task { @MainActor in file.progress = 0.3 * progress }
             }
         }
@@ -491,7 +516,7 @@ final class BatchWorkflow {
         var trackIdsByChannel: [(channel: Int, trackId: String)] = []
 
         // Auphonic names the exported tracks after the uploaded file names,
-        // so each track is uploaded as "<trackId>.wav". Those names live in a
+        // so each track is uploaded as "<trackId>.wav" (or ".flac"). Those names live in a
         // folder private to this file: in the shared temp folder a leftover
         // from a crashed run would block the rename and the UUID-named file
         // would be uploaded instead, breaking the track mapping later.
@@ -514,12 +539,19 @@ final class BatchWorkflow {
             }.value
 
             let trackId = config.trackId(for: channel)
-            let named = uploadDirectory.appendingPathComponent("\(trackId).wav")
-            do {
-                try FileManager.default.moveItem(at: extracted, to: named)
-            } catch {
+            let named: URL
+            if let flac = try await flacForUpload(extracted, named: trackId) {
                 try? FileManager.default.removeItem(at: extracted)
-                throw error
+                workDirectories.append(flac.deletingLastPathComponent())
+                named = flac
+            } else {
+                named = uploadDirectory.appendingPathComponent("\(trackId).wav")
+                do {
+                    try FileManager.default.moveItem(at: extracted, to: named)
+                } catch {
+                    try? FileManager.default.removeItem(at: extracted)
+                    throw error
+                }
             }
 
             uploads.append((fieldName: trackId, file: named))
@@ -714,7 +746,7 @@ final class BatchWorkflow {
         let needsTrim = maxDuration.map { file.duration > $0 } ?? false
         let coversWholeFile = channels == Array(1...file.channelCount) && !needsTrim
 
-        let uploadFile: URL
+        var uploadFile: URL
         if coversWholeFile {
             uploadFile = source
         } else {
@@ -728,6 +760,10 @@ final class BatchWorkflow {
                 )
             }.value
             registerScratch(uploadFile)
+        }
+        if let flac = try await flacForUpload(uploadFile) {
+            registerScratch(flac.deletingLastPathComponent())
+            uploadFile = flac
         }
 
         do {

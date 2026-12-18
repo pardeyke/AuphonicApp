@@ -368,6 +368,7 @@ final class AppViewModel {
     private func makeWorkflow() -> BatchWorkflow {
         let wf = BatchWorkflow(apiClient: apiClient)
         wf.deleteProductionsAfterDownload = settingsManager.deleteProductionsAfterDownload
+        wf.uploadFormat = settingsManager.uploadFormat
         if let pollInterval {
             wf.pollInterval = pollInterval
             wf.retryDelay = pollInterval

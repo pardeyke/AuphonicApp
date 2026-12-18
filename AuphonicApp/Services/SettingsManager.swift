@@ -20,6 +20,7 @@ final class SettingsManager {
         static let audioOutputDevice = "audioOutputDevice"
         static let deleteProductionsAfterDownload = "deleteProductionsAfterDownload"
         static let appMode = "appMode"
+        static let uploadFormat = "uploadFormat"
     }
 
     /// Last used working mode (Standard or Mix Preparation)
@@ -59,6 +60,12 @@ final class SettingsManager {
     var audioOutputDevice: String {
         get { defaults.string(forKey: Keys.audioOutputDevice) ?? "" }
         set { defaults.set(newValue, forKey: Keys.audioOutputDevice) }
+    }
+
+    /// How audio is sent to Auphonic; FLAC unless the user chose otherwise
+    var uploadFormat: UploadFormat {
+        get { UploadFormat(rawValue: defaults.string(forKey: Keys.uploadFormat) ?? "") ?? .flac }
+        set { defaults.set(newValue.rawValue, forKey: Keys.uploadFormat) }
     }
 
     /// Housekeeping: delete productions on Auphonic once their output has been

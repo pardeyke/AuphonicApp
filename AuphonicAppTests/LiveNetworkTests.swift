@@ -73,7 +73,7 @@ struct LiveNetworkTests {
     }
 
     private func run(_ connection: Connection, channels: Int, seconds: Double, stallTimeout: TimeInterval = 60,
-                     mode: ProductionMode? = nil) async throws -> Result {
+                     mode: ProductionMode? = nil, uploadFormat: UploadFormat = .flac) async throws -> Result {
         let client = try makeClient(connection, stallTimeout: stallTimeout)
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent("live_\(UUID().uuidString)")
         let destination = folder.appendingPathComponent("out")
@@ -83,6 +83,7 @@ struct LiveNetworkTests {
         let file = try makeTake("network-test-\(connection).wav", channels: channels, seconds: seconds, in: folder)
         let workflow = BatchWorkflow(apiClient: client)
         workflow.deleteProductionsAfterDownload = true
+        workflow.uploadFormat = uploadFormat
         let start = Date()
 
         if let mode {
@@ -124,6 +125,10 @@ struct LiveNetworkTests {
 
     @Test func cleanConnection() async throws {
         expectProcessed(try await run(.clean, channels: 2, seconds: 20))
+    }
+
+    @Test func cleanConnectionOriginalUpload() async throws {
+        expectProcessed(try await run(.clean, channels: 2, seconds: 20, uploadFormat: .original))
     }
 
     @Test func uploadCutTwice() async throws {
