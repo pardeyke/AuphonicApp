@@ -38,6 +38,20 @@ struct SettingsView: View {
             }
 
             Section {
+                Picker("Upload Format", selection: $settingsManager.uploadFormat) {
+                    ForEach(UploadFormat.allCases) { format in
+                        Text(format.title).tag(format)
+                    }
+                }
+                .accessibilityIdentifier("settings.uploadFormat")
+                Text("Compact sends uncompressed audio as FLAC, at well under half the size of a 32-bit float WAV: faster, and less to repeat on a poor connection. 16- and 24-bit audio is unchanged, 32-bit float is sent as 24-bit. Files with peaks above 0 dBFS and already compressed files are always sent as they are. Your output files are the same either way.")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+            } header: {
+                Text("Upload")
+            }
+
+            Section {
                 Toggle("Delete productions on Auphonic after download",
                        isOn: $settingsManager.deleteProductionsAfterDownload)
                     .accessibilityIdentifier("settings.deleteAfterDownload")

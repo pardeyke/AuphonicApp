@@ -59,6 +59,8 @@ enum UITestEnvironment {
         if let rawMode = environment[Key.mode], let mode = AppMode(rawValue: rawMode) {
             settings.appMode = mode
         }
+        // The UI tests check the uploads as the WAVs they were extracted as
+        settings.uploadFormat = .original
         settings.deleteProductionsAfterDownload = environment[Key.deleteAfterDownload] == "1"
 
         let api = SimulatedAuphonicAPI(

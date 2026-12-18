@@ -19,10 +19,41 @@ final class BatchWorkflow {
     private(set) var totalCount = 0
     private(set) var lastOutputDirectory: URL?
 
-    /// Overall progress 0-1 (-1 = hidden)
+    /// Overall progress 0-1 (-1 = hidden): the finished files plus the
+    /// share of the one in work, so the bar moves during a transfer too
     var overallProgress: Double {
         guard isRunning, totalCount > 0 else { return -1 }
-        return Double(completedCount) / Double(totalCount)
+        let current = min(1, max(0, currentFile?.progress ?? 0))
+        return min(1, (Double(completedCount) + current) / Double(totalCount))
+    }
+
+    /// Called for every file whose output has been written
+    var onFileDone: ((BatchFile) -> Void)?
+
+    /// The file being processed right now
+    private var currentFile: BatchFile?
+
+    /// Singletrack: 0…1 per job of the current file, keyed by its channels.
+    /// The jobs run side by side, the file shows their average.
+    private var jobProgress: [[Int]: Double] = [:]
+    private var jobCount = 0
+
+    /// Whether a transfer may still report progress for `file`. URLSession
+    /// reports from its own queue, so the last fraction of a transfer can
+    /// arrive after the file has moved on or finished.
+    private func acceptsTransferProgress(_ file: BatchFile) -> Bool {
+        guard isRunning, currentFile === file, case .processing = file.status else { return false }
+        return true
+    }
+
+    private func setTransferProgress(_ value: Double, file: BatchFile) {
+        if acceptsTransferProgress(file) { file.progress = value }
+    }
+
+    private func setProgress(_ value: Double, of job: UploadJob, file: BatchFile) {
+        jobProgress[job.channelIndices] = min(1, max(0, value))
+        guard jobCount > 0 else { return }
+        file.progress = 0.9 * jobProgress.values.reduce(0, +) / Double(jobCount)
     }
 
     private let apiClient: any AuphonicAPI
@@ -31,6 +62,9 @@ final class BatchWorkflow {
     /// Housekeeping: delete each file's productions on Auphonic once its
     /// output has been written successfully (failed files keep theirs)
     var deleteProductionsAfterDownload = false
+
+    /// Whether uncompressed audio is packed as FLAC for the upload
+    var uploadFormat: UploadFormat = .original
 
     /// Temp files of the file currently being processed. Jobs register them
     /// the moment they exist: a task group drops the results of children
@@ -185,6 +219,8 @@ final class BatchWorkflow {
 
             batchStatus = "File \(index + 1) of \(files.count): \(file.fileName)"
 
+            currentFile = file
+            defer { currentFile = nil }
             do {
                 try await process(index, file)
             } catch where Self.isCancellation(error) {
@@ -195,7 +231,9 @@ final class BatchWorkflow {
                 failures += 1
             }
 
+            currentFile = nil
             completedCount += 1
+            if case .done = file.status { onFileDone?(file) }
         }
 
         if Task.isCancelled {
@@ -210,6 +248,24 @@ final class BatchWorkflow {
             title: Task.isCancelled ? "Batch Cancelled" : (failures == 0 ? "Batch Complete" : "Batch Finished with Errors"),
             body: statusText
         )
+    }
+
+    // MARK: - Upload Format
+
+    /// The FLAC copy to upload instead of `url`, or `nil` when `url` itself
+    /// goes out: by setting, or because `UploadCompressor` leaves the file
+    /// alone. A file that cannot be converted is never a reason to fail.
+    private func flacForUpload(_ url: URL, named name: String? = nil) async throws -> URL? {
+        guard uploadFormat == .flac else { return nil }
+        let encoding = Task.detached(priority: .userInitiated) {
+            try? UploadCompressor.flacCopy(of: url, named: name)
+        }
+        let copy = await withTaskCancellationHandler { await encoding.value } onCancel: { encoding.cancel() }
+        if Task.isCancelled {
+            if let copy { UploadCompressor.remove(copy) }
+            throw CancellationError()
+        }
+        return copy
     }
 
     // MARK: - Retrying
@@ -300,8 +356,9 @@ final class BatchWorkflow {
         var productionUuids: [String] = []
         scratchFiles.removeAll()
         defer { removeScratchFiles() }
+        jobProgress.removeAll()
+        jobCount = jobs.count
 
-        var done = 0
         for batch in stride(from: 0, to: jobs.count, by: Self.maxConcurrentJobs).map({
             Array(jobs[$0..<min($0 + Self.maxConcurrentJobs, jobs.count)])
         }) {
@@ -318,8 +375,7 @@ final class BatchWorkflow {
                 for try await result in group {
                     results.append((result.job, result.downloaded))
                     productionUuids.append(result.productionUuid)
-                    done += 1
-                    file.progress = 0.9 * Double(done) / Double(jobs.count)
+                    setProgress(1, of: result.job, file: file)
                 }
             }
         }
@@ -398,6 +454,10 @@ final class BatchWorkflow {
             }
         }
 
+        file.status = .processing("Preparing…")
+        let flacUpload = try await flacForUpload(uploadFile, named: source.deletingPathExtension().lastPathComponent)
+        defer { if let flacUpload { UploadCompressor.remove(flacUpload) } }
+
         try Task.checkCancellation()
         let title = source.deletingPathExtension().lastPathComponent
         let settings = config.productionSettings(for: file)
@@ -410,19 +470,22 @@ final class BatchWorkflow {
         }
 
         try await retrying("Uploading…", file: file) {
-            try await apiClient.uploadFile(productionUuid: uuid, file: uploadFile) { progress in
-                Task { @MainActor in file.progress = 0.3 * progress }
+            try await apiClient.uploadFile(productionUuid: uuid, file: flacUpload ?? uploadFile) { progress in
+                Task { @MainActor in self.setTransferProgress(0.3 * progress, file: file) }
             }
         }
         try Task.checkCancellation()
         try await startProduction(uuid, step: "Starting…", file: file)
 
         let outputUrl = try await pollForOutputURL(
-            productionUuid: uuid, label: file.fileName, step: "Processing…", file: file)
+            productionUuid: uuid, label: file.fileName, step: "Processing…", file: file
+        ) { progress in
+            file.progress = 0.3 + 0.5 * progress
+        }
 
         let downloaded = try await retrying("Downloading…", file: file) {
             try await apiClient.downloadFile(from: outputUrl) { progress in
-                Task { @MainActor in file.progress = 0.8 + 0.15 * progress }
+                Task { @MainActor in self.setTransferProgress(0.8 + 0.15 * progress, file: file) }
             }
         }
         defer { try? FileManager.default.removeItem(at: downloaded) }
@@ -433,7 +496,7 @@ final class BatchWorkflow {
             // The video keeps its container; the processed audio replaces its audio track
             outputURL = Self.resolveOutputURL(for: source, destination: destination)
             try await VideoContainer.replaceAudio(in: source, with: downloaded, output: outputURL) { progress in
-                Task { @MainActor in file.progress = 0.95 + 0.05 * progress }
+                Task { @MainActor in self.setTransferProgress(0.95 + 0.05 * progress, file: file) }
             }
         } else {
             // With a preset in charge the format is only known from what the API
@@ -491,7 +554,7 @@ final class BatchWorkflow {
         var trackIdsByChannel: [(channel: Int, trackId: String)] = []
 
         // Auphonic names the exported tracks after the uploaded file names,
-        // so each track is uploaded as "<trackId>.wav". Those names live in a
+        // so each track is uploaded as "<trackId>.wav" (or ".flac"). Those names live in a
         // folder private to this file: in the shared temp folder a leftover
         // from a crashed run would block the rename and the UUID-named file
         // would be uploaded instead, breaking the track mapping later.
@@ -514,12 +577,19 @@ final class BatchWorkflow {
             }.value
 
             let trackId = config.trackId(for: channel)
-            let named = uploadDirectory.appendingPathComponent("\(trackId).wav")
-            do {
-                try FileManager.default.moveItem(at: extracted, to: named)
-            } catch {
+            let named: URL
+            if let flac = try await flacForUpload(extracted, named: trackId) {
                 try? FileManager.default.removeItem(at: extracted)
-                throw error
+                workDirectories.append(flac.deletingLastPathComponent())
+                named = flac
+            } else {
+                named = uploadDirectory.appendingPathComponent("\(trackId).wav")
+                do {
+                    try FileManager.default.moveItem(at: extracted, to: named)
+                } catch {
+                    try? FileManager.default.removeItem(at: extracted)
+                    throw error
+                }
             }
 
             uploads.append((fieldName: trackId, file: named))
@@ -544,8 +614,7 @@ final class BatchWorkflow {
         try await retrying("Uploading \(uploads.count) tracks…", file: file) {
             try await apiClient.uploadFiles(productionUuid: productionUuid, files: uploads) { [weak self] fraction in
                 Task { @MainActor [weak self] in
-                    guard self?.isRunning == true else { return }
-                    file.progress = 0.1 + fraction * 0.35
+                    self?.setTransferProgress(0.1 + fraction * 0.35, file: file)
                 }
             }
         }
@@ -566,7 +635,11 @@ final class BatchWorkflow {
         }
 
         let archive = try await retrying("Downloading tracks…", file: file) {
-            try await apiClient.downloadFile(from: tracksFile.downloadUrl)
+            try await apiClient.downloadFile(from: tracksFile.downloadUrl) { [weak self] fraction in
+                Task { @MainActor [weak self] in
+                    self?.setTransferProgress(0.85 + fraction * 0.05, file: file)
+                }
+            }
         }
         tempFiles.append(archive)
 
@@ -714,7 +787,7 @@ final class BatchWorkflow {
         let needsTrim = maxDuration.map { file.duration > $0 } ?? false
         let coversWholeFile = channels == Array(1...file.channelCount) && !needsTrim
 
-        let uploadFile: URL
+        var uploadFile: URL
         if coversWholeFile {
             uploadFile = source
         } else {
@@ -728,6 +801,10 @@ final class BatchWorkflow {
                 )
             }.value
             registerScratch(uploadFile)
+        }
+        if let flac = try await flacForUpload(uploadFile) {
+            registerScratch(flac.deletingLastPathComponent())
+            uploadFile = flac
         }
 
         do {
@@ -744,18 +821,31 @@ final class BatchWorkflow {
 
             // 3. Upload + start
             try await retrying("Uploading \(job.label)…", file: file) {
-                try await apiClient.uploadFile(productionUuid: uuid, file: uploadFile)
+                try await apiClient.uploadFile(productionUuid: uuid, file: uploadFile) { [weak self] fraction in
+                    Task { @MainActor [weak self] in
+                        guard let self, self.acceptsTransferProgress(file) else { return }
+                        self.setProgress(0.4 * fraction, of: job, file: file)
+                    }
+                }
             }
             try Task.checkCancellation()
             try await startProduction(uuid, step: "Starting \(job.label)…", file: file)
 
             // 4. Poll until done
             let outputUrl = try await pollForOutputURL(
-                productionUuid: uuid, label: job.label, step: "Processing \(job.label)…", file: file)
+                productionUuid: uuid, label: job.label, step: "Processing \(job.label)…", file: file
+            ) { progress in
+                self.setProgress(0.4 + 0.45 * progress, of: job, file: file)
+            }
 
             // 5. Download
             let downloaded = try await retrying("Downloading \(job.label)…", file: file) {
-                try await apiClient.downloadFile(from: outputUrl)
+                try await apiClient.downloadFile(from: outputUrl) { [weak self] fraction in
+                    Task { @MainActor [weak self] in
+                        guard let self, self.acceptsTransferProgress(file) else { return }
+                        self.setProgress(0.85 + 0.15 * fraction, of: job, file: file)
+                    }
+                }
             }
             registerScratch(downloaded)
 
@@ -813,9 +903,11 @@ final class BatchWorkflow {
     /// Singletrack productions deliver one output file; its URL is what the
     /// download step needs.
     private func pollForOutputURL(
-        productionUuid: String, label: String, step: String, file: BatchFile
+        productionUuid: String, label: String, step: String, file: BatchFile,
+        onProgress: ((Double) -> Void)? = nil
     ) async throws -> String {
-        let status = try await pollUntilDone(productionUuid: productionUuid, label: label, step: step, file: file)
+        let status = try await pollUntilDone(
+            productionUuid: productionUuid, label: label, step: step, file: file, onProgress: onProgress)
         guard !status.outputFileUrl.isEmpty else {
             throw AuphonicAPIClient.APIError.decodingError("No output file URL for \(label)")
         }

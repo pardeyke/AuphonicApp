@@ -91,6 +91,14 @@ struct SettingsManagerTests {
         #expect(box.manager.audioOutputDevice == device)
     }
 
+    @Test func uploadFormatDefaultsToFlacAndPersists() {
+        let box = Sandbox()
+        defer { box.tearDown() }
+        #expect(box.manager.uploadFormat == .flac)
+        box.manager.uploadFormat = .original
+        #expect(box.manager.uploadFormat == .original)
+    }
+
     @Test func deleteProductionsPersistence() {
         let box = Sandbox()
         defer { box.tearDown() }

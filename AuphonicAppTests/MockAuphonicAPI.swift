@@ -34,6 +34,9 @@ final class MockAuphonicAPI: AuphonicAPI {
         }
     }
 
+    /// Called while an upload is half way through
+    var midUpload: (() -> Void)?
+
     private(set) var productions: [Production] = []
     private(set) var deleted: [String] = []
     private(set) var downloadsReturned: [URL] = []
@@ -102,6 +105,12 @@ final class MockAuphonicAPI: AuphonicAPI {
             let channels = (try? AVAudioFile(forReading: entry.file)).map { Int($0.fileFormat.channelCount) } ?? 0
             production.uploads.append(Upload(fieldName: entry.fieldName, file: entry.file,
                                              fileName: entry.file.lastPathComponent, channels: channels))
+        }
+        if let midUpload {
+            onProgress?(0.5)
+            // the workflow hops to the main actor to store the fraction
+            try? await Task.sleep(for: .milliseconds(20))
+            midUpload()
         }
         onProgress?(1)
     }

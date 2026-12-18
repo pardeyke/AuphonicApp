@@ -277,6 +277,129 @@ struct BatchWorkflowTests {
         #expect(scene.api.production("prod-1")?.polls == 4)
     }
 
+    // MARK: Progress
+
+    @Test func progressMovesDuringTheUpload() async throws {
+        // Standard mode: the upload is the first 30 % of a file
+        var scene = Scene()
+        let first = try scene.take(named: "a.wav", channels: 1) { _ in 0.3 }
+        let second = try scene.take(named: "b.wav", channels: 1) { _ in 0.3 }
+        scene.api.downloadContent[MockAuphonicAPI.singletrackOutputURL("prod-1")] = try processedMono(0.6)
+        scene.api.downloadContent[MockAuphonicAPI.singletrackOutputURL("prod-2")] = try processedMono(0.6)
+        var seen: [(file: Double, overall: Double)] = []
+        let workflow = scene.workflow
+        scene.api.midUpload = { seen.append((first.progress + second.progress, workflow.overallProgress)) }
+        let config = StandardModeConfig()
+        config.options.levelerEnabled = true
+        var finished: [String] = []
+        workflow.onFileDone = { finished.append($0.fileName) }
+        workflow.start(files: [first, second], config: config, destination: scene.destination)
+        await scene.waitUntilFinished()
+        #expect(finished == ["a.wav", "b.wav"])
+        #expect(seen.count == 2)
+        if seen.count == 2 {
+            #expect(abs(seen[0].file - 0.15) < 0.001)
+            #expect(abs(seen[0].overall - 0.075) < 0.001)
+            #expect(abs(seen[1].file - 1.15) < 0.001)       // first file done, second half uploaded
+            #expect(abs(seen[1].overall - 0.575) < 0.001)
+        }
+        #expect(workflow.overallProgress == -1)
+        scene.tearDown()
+
+        // Singletrack: every channel's upload counts
+        scene = Scene()
+        let take = try scene.take(named: "take.wav", channels: 2) { _ in 0.2 }
+        scene.api.downloadContentByTitle["take Ch 1"] = try processedMono(0.7)
+        scene.api.downloadContentByTitle["take Ch 2"] = try processedMono(-0.5)
+        var during: [Double] = []
+        scene.api.midUpload = { during.append(take.progress) }
+        scene.workflow.start(groups: singletrackGroup(for: take) { $0.sharedOptions.levelerEnabled = true },
+                             destination: scene.destination)
+        await scene.waitUntilFinished()
+        #expect(take.progress == 1)
+        #expect(during.count == 2)
+        #expect(during.allSatisfy { $0 > 0 && $0 < 0.9 })
+        scene.tearDown()
+    }
+
+    // MARK: Upload format
+
+    @Test func flacUploadInEveryPath() async throws {
+        // Standard mode: the whole file, under its own name
+        var scene = Scene()
+        scene.workflow.uploadFormat = .flac
+        let interview = try scene.take(named: "interview.wav", channels: 2) { _ in 0.3 }
+        let config = StandardModeConfig()
+        config.options.levelerEnabled = true
+        scene.api.downloadContent[MockAuphonicAPI.singletrackOutputURL("prod-1")] = try processedMono(0.6)
+        scene.workflow.start(files: [interview], config: config, destination: scene.destination)
+        await scene.waitUntilFinished()
+        #expect(interview.status == .done(scene.destination.appendingPathComponent("interview.wav")))
+        var uploads = scene.api.productions.flatMap(\.uploads)
+        #expect(uploads.map(\.fileName) == ["interview.flac"])
+        #expect(uploads[0].channels == 2)
+        #expect(!FileManager.default.fileExists(atPath: uploads[0].file.path))
+        // "Keep Format" still follows the source, not the upload
+        let outputFiles = scene.api.productions[0].settings["output_files"] as? [[String: Any]]
+        #expect(outputFiles?.first?["format"] as? String == "wav-24bit")
+        scene.tearDown()
+
+        // Singletrack: one mono FLAC per channel
+        scene = Scene()
+        scene.workflow.uploadFormat = .flac
+        let take = try scene.take(named: "take.wav", channels: 2, bitDepth: 32, isFloat: true) { _ in 0.2 }
+        scene.api.downloadContentByTitle["take Ch 1"] = try processedMono(0.7)
+        scene.api.downloadContentByTitle["take Ch 2"] = try processedMono(-0.5)
+        scene.workflow.start(groups: singletrackGroup(for: take) { $0.sharedOptions.levelerEnabled = true },
+                             destination: scene.destination)
+        await scene.waitUntilFinished()
+        let output = scene.destination.appendingPathComponent("take.wav")
+        #expect(take.status == .done(output))
+        #expect(abs(try readChannel(output, channel: 1)[0] - (-0.5)) < 1e-5)
+        uploads = scene.api.productions.flatMap(\.uploads)
+        #expect(uploads.count == 2)
+        #expect(uploads.allSatisfy { $0.file.pathExtension == "flac" && $0.channels == 1 })
+        #expect(uploads.allSatisfy { !FileManager.default.fileExists(atPath: $0.file.deletingLastPathComponent().path) })
+        scene.tearDown()
+
+        // Multitrack: the tracks keep the names Auphonic maps them back by
+        scene = Scene()
+        scene.workflow.uploadFormat = .flac
+        let multi = try scene.take(named: "scene.wav", channels: 2) { _ in 0.05 }
+        scene.api.downloadContent[MockAuphonicAPI.tracksURL("prod-1")] = buildStoredZip([
+            ("Ch_2_Right.wav", try processedMono(0.5, bitDepth: 16), true),
+            ("Ch_1_Left.wav", try processedMono(0.4, bitDepth: 16), true)
+        ])
+        scene.workflow.start(groups: singletrackGroup(for: multi) { $0.productionMode = .multitrack },
+                             destination: scene.destination)
+        await scene.waitUntilFinished()
+        #expect(multi.status == .done(scene.destination.appendingPathComponent("scene.wav")))
+        uploads = scene.api.productions.flatMap(\.uploads)
+        #expect(uploads.map(\.fileName) == ["Ch_1_Left.flac", "Ch_2_Right.flac"])
+        #expect(uploads.map(\.fieldName) == ["Ch_1_Left", "Ch_2_Right"])
+        #expect(abs(try readChannel(scene.destination.appendingPathComponent("scene.wav"), channel: 1)[0] - 0.5) < 1e-4)
+        #expect(uploads.allSatisfy { !FileManager.default.fileExists(atPath: $0.file.path) })
+        scene.tearDown()
+    }
+
+    /// FLAC would clip a float take that goes above 0 dBFS
+    @Test func takesAboveFullScaleAreUploadedAsWav() async throws {
+        let scene = Scene()
+        defer { scene.tearDown() }
+        scene.workflow.uploadFormat = .flac
+        let file = try scene.take(named: "hot.wav", channels: 2, bitDepth: 32, isFloat: true) { ch in ch == 0 ? 1.6 : 0.2 }
+        scene.api.downloadContentByTitle["hot Ch 1"] = try processedMono(0.7)
+        scene.api.downloadContentByTitle["hot Ch 2"] = try processedMono(0.1)
+
+        scene.workflow.start(groups: singletrackGroup(for: file) { $0.sharedOptions.levelerEnabled = true },
+                             destination: scene.destination)
+        await scene.waitUntilFinished()
+
+        #expect(file.status == .done(scene.destination.appendingPathComponent("hot.wav")))
+        let extensions = Dictionary(uniqueKeysWithValues: scene.api.productions.map { ($0.title, $0.uploads[0].file.pathExtension) })
+        #expect(extensions == ["hot Ch 1": "wav", "hot Ch 2": "flac"])
+    }
+
     // MARK: Unreliable connection
 
     /// Every step loses its connection once or more; the file still arrives
