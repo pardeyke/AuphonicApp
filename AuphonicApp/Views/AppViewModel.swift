@@ -120,9 +120,12 @@ final class AppViewModel {
             defer { loadsInFlight -= 1 }
 
             // Folder expansion and metadata reads are file I/O; keep them off the main actor
-            let (attempted, scanned) = await Task.detached(priority: .userInitiated) {
+            let (attempted, scanned, skippedVideos) = await Task.detached(priority: .userInitiated) {
                 let audioURLs = Self.collectAudioURLs(from: urls, mode: mode).filter { !known.contains($0) }
-                return (audioURLs.count, audioURLs.compactMap { BatchFile(url: $0) })
+                let files = audioURLs.compactMap { BatchFile(url: $0) }
+                let loadedURLs = Set(files.map(\.url))
+                let skippedVideos = audioURLs.contains { !loadedURLs.contains($0) && VideoContainer.isVideoFile($0) }
+                return (audioURLs.count, files, skippedVideos)
             }.value
 
             // The batch may have changed while scanning: another load can
@@ -142,7 +145,8 @@ final class AppViewModel {
             }
 
             if loaded.count < attempted {
-                showAlert("\(attempted - loaded.count) file(s) could not be read and were skipped.")
+                let hint = skippedVideos ? " Videos need an audio track." : ""
+                showAlert("\(attempted - loaded.count) file(s) could not be read and were skipped.\(hint)")
             }
         }
     }
@@ -238,6 +242,27 @@ final class AppViewModel {
         if selectedGroupID == nil || !groups.contains(where: { $0.id == selectedGroupID }) {
             selectedGroupID = groups.first?.id
         }
+    }
+
+    /// Files in the order the sidebar shows them: grouped by timecode in
+    /// Mix Preparation, as added in Standard mode
+    var filesInDisplayOrder: [BatchFile] {
+        mode == .mixPreparation ? groups.flatMap(\.files) : batchFiles
+    }
+
+    /// Keyboard navigation: moves the selection `offset` rows up (negative)
+    /// or down (positive), clamped to the ends of the list. With nothing
+    /// selected, the first row is selected.
+    func selectAdjacentFile(offset: Int) {
+        let files = filesInDisplayOrder
+        guard !files.isEmpty else { return }
+        guard let current = files.firstIndex(where: { $0.id == selectedFileID }) else {
+            selectFile(files[0])
+            return
+        }
+        let target = min(max(current + offset, 0), files.count - 1)
+        guard target != current else { return }
+        selectFile(files[target])
     }
 
     func selectFile(_ file: BatchFile) {
@@ -343,7 +368,11 @@ final class AppViewModel {
     private func makeWorkflow() -> BatchWorkflow {
         let wf = BatchWorkflow(apiClient: apiClient)
         wf.deleteProductionsAfterDownload = settingsManager.deleteProductionsAfterDownload
-        if let pollInterval { wf.pollInterval = pollInterval }
+        if let pollInterval {
+            wf.pollInterval = pollInterval
+            wf.retryDelay = pollInterval
+            wf.reachabilityInterval = pollInterval
+        }
         return wf
     }
 

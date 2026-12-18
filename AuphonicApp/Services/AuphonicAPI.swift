@@ -25,6 +25,11 @@ protocol AuphonicAPI: AnyObject {
     func getProductionStatus(productionUuid: String) async throws -> ProductionStatus
     func downloadFile(from urlString: String, onProgress: (@Sendable (Double) -> Void)?) async throws -> URL
     func deleteProduction(uuid: String) async throws
+
+    /// Whether the Auphonic server answers at all right now. The network path
+    /// is no substitute: behind a hotspot the Mac stays "connected" while the
+    /// phone has no reception.
+    func isReachable() async -> Bool
 }
 
 /// Everything the app talks to Auphonic about: the batch engine's calls plus

@@ -20,6 +20,8 @@ struct BatchWorkflowTests {
         init() {
             workflow = BatchWorkflow(apiClient: api)
             workflow.pollInterval = .milliseconds(5)
+            workflow.retryDelay = .milliseconds(1)
+            workflow.reachabilityInterval = .milliseconds(5)
             let base = FileManager.default.temporaryDirectory
                 .appendingPathComponent("wf_\(UUID().uuidString)", isDirectory: true)
             destination = base.appendingPathComponent("out", isDirectory: true)
@@ -108,6 +110,7 @@ struct BatchWorkflowTests {
         config.options.noiseEnabled = true
         scene.api.downloadContent[MockAuphonicAPI.singletrackOutputURL("prod-1")] = try processedMono(0.1)
         scene.workflow.deleteProductionsAfterDownload = true
+        scene.api.deleteErrors = [URLError(.networkConnectionLost)]          // a lost request is repeated
 
         scene.workflow.start(files: [file], config: config, destination: scene.destination)
         await scene.waitUntilFinished()
@@ -272,6 +275,135 @@ struct BatchWorkflowTests {
 
         #expect(file.status == .done(scene.destination.appendingPathComponent("flaky.wav")))
         #expect(scene.api.production("prod-1")?.polls == 4)
+    }
+
+    // MARK: Unreliable connection
+
+    /// Every step loses its connection once or more; the file still arrives
+    @Test func everyStepSurvivesConnectionLoss() async throws {
+        let scene = Scene()
+        defer { scene.tearDown() }
+        let file = try scene.take(named: "train.wav", channels: 1) { _ in 0.2 }
+        let config = StandardModeConfig()
+        config.options.levelerEnabled = true
+        scene.api.createErrors = [URLError(.notConnectedToInternet)]
+        scene.api.uploadErrors = [URLError(.networkConnectionLost), URLError(.timedOut),
+                                  AuphonicAPIClient.APIError.httpError(502, "")]
+        scene.api.startErrors = [URLError(.timedOut)]
+        scene.api.downloadErrors = [URLError(.networkConnectionLost)]
+        scene.api.unreachableChecks = 3
+        scene.api.downloadContent[MockAuphonicAPI.singletrackOutputURL("prod-1")] = try processedMono(0.25)
+
+        scene.workflow.start(files: [file], config: config, destination: scene.destination)
+        await scene.waitUntilFinished()
+
+        #expect(file.status == .done(scene.destination.appendingPathComponent("train.wav")))
+        #expect(scene.api.productions.count == 1)
+        #expect(scene.api.uploadAttempts == 4)
+        #expect(scene.api.startRequests == 2)
+        #expect(scene.api.downloadAttempts == 2)
+    }
+
+    /// The start request arrived but its answer did not: no second start
+    @Test func lostStartAnswerDoesNotStartTwice() async throws {
+        let scene = Scene()
+        defer { scene.tearDown() }
+        let file = try scene.take(named: "once.wav", channels: 1) { _ in 0.2 }
+        let config = StandardModeConfig()
+        config.options.levelerEnabled = true
+        scene.api.startErrors = [URLError(.timedOut)]
+        scene.api.startArrivesDespiteError = true
+        scene.api.downloadContent[MockAuphonicAPI.singletrackOutputURL("prod-1")] = try processedMono(0.25)
+
+        scene.workflow.start(files: [file], config: config, destination: scene.destination)
+        await scene.waitUntilFinished()
+
+        #expect(file.status == .done(scene.destination.appendingPathComponent("once.wav")))
+        #expect(scene.api.startRequests == 1)
+    }
+
+    /// A long outage pauses the batch instead of failing it file by file
+    @Test func outagePausesTheBatchAndCancelEndsIt() async throws {
+        let scene = Scene()
+        defer { scene.tearDown() }
+        let files = [try scene.take(named: "a.wav", channels: 1) { _ in 0.2 },
+                     try scene.take(named: "b.wav", channels: 1) { _ in 0.2 }]
+        let config = StandardModeConfig()
+        config.options.levelerEnabled = true
+        scene.api.uploadErrors = [URLError(.notConnectedToInternet)]
+        scene.api.unreachableChecks = .max
+
+        scene.workflow.start(files: files, config: config, destination: scene.destination)
+        for _ in 0..<500 where scene.api.reachabilityChecks < 5 { try await Task.sleep(for: .milliseconds(10)) }
+        #expect(scene.workflow.isRunning)
+        #expect(scene.workflow.statusText.hasPrefix("Waiting for connection…"))
+        #expect(files[0].status == .processing("Waiting for connection…"))
+        #expect(files[1].status == .pending)
+
+        scene.workflow.cancel()
+        await scene.waitUntilFinished()
+        #expect(files.allSatisfy { $0.status == .pending })
+        #expect(scene.workflow.statusText.hasPrefix("Cancelled"))
+    }
+
+    /// An outage longer than all tolerated poll failures does not lose the production
+    @Test func outageWhileProcessingOnlyPausesPolling() async throws {
+        let scene = Scene()
+        defer { scene.tearDown() }
+        let file = try scene.take(named: "tunnel.wav", channels: 1) { _ in 0.2 }
+        let config = StandardModeConfig()
+        config.options.levelerEnabled = true
+        scene.api.transientStatusErrors = 1
+        scene.api.unreachableChecks = BatchWorkflow.maxConsecutivePollFailures * 2
+        scene.api.downloadContent[MockAuphonicAPI.singletrackOutputURL("prod-1")] = try processedMono(0.25)
+
+        scene.workflow.start(files: [file], config: config, destination: scene.destination)
+        await scene.waitUntilFinished()
+
+        #expect(file.status == .done(scene.destination.appendingPathComponent("tunnel.wav")))
+        #expect(scene.api.production("prod-1")?.polls == 2)
+    }
+
+    @Test func permanentErrorsAreNotRetried() async throws {
+        let scene = Scene()
+        defer { scene.tearDown() }
+        let file = try scene.take(named: "no.wav", channels: 1) { _ in 0.2 }
+        let config = StandardModeConfig()
+        config.options.levelerEnabled = true
+        scene.api.uploadErrors = [AuphonicAPIClient.APIError.httpError(400, "Bad file")]
+
+        scene.workflow.start(files: [file], config: config, destination: scene.destination)
+        await scene.waitUntilFinished()
+
+        #expect(file.status == .failed("Bad file"))
+        #expect(scene.api.uploadAttempts == 1)
+        #expect(scene.api.reachabilityChecks == 0)
+    }
+
+    @Test func retriesEndAtTheLimit() async throws {
+        let scene = Scene()
+        defer { scene.tearDown() }
+        let file = try scene.take(named: "never.wav", channels: 1) { _ in 0.2 }
+        let config = StandardModeConfig()
+        config.options.levelerEnabled = true
+        scene.api.uploadErrors = Array(repeating: AuphonicAPIClient.APIError.httpError(503, "Busy"), count: 50)
+
+        scene.workflow.start(files: [file], config: config, destination: scene.destination)
+        await scene.waitUntilFinished()
+
+        #expect(file.status == .failed("Busy"))
+        #expect(scene.api.uploadAttempts == NetworkRetry.maxServerAttempts)
+    }
+
+    @Test func retryRules() {
+        #expect(NetworkRetry.maxAttempts(for: URLError(.networkConnectionLost)) == NetworkRetry.maxConnectionAttempts)
+        #expect(NetworkRetry.isConnectionError(NSError(domain: kCFErrorDomainCFNetwork as String, code: 310)))
+        #expect(NetworkRetry.maxAttempts(for: URLError(.cancelled)) == 1)
+        #expect(NetworkRetry.maxAttempts(for: URLError(.cannotWriteToFile)) == 1)
+        #expect(NetworkRetry.maxAttempts(for: AuphonicAPIClient.APIError.invalidToken) == 1)
+        #expect(NetworkRetry.delay(afterAttempt: 1, base: .seconds(2)) == .seconds(2))
+        #expect(NetworkRetry.delay(afterAttempt: 3, base: .seconds(2)) == .seconds(8))
+        #expect(NetworkRetry.delay(afterAttempt: 19, base: .seconds(2)) == NetworkRetry.maxDelay)
     }
 
     /// One failing channel job must not leave the other job's files behind

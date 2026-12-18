@@ -9,7 +9,12 @@ import AVFoundation
 @Observable
 final class BatchWorkflow {
     private(set) var isRunning = false
-    private(set) var statusText = "Ready"
+    /// Steps currently waiting for the connection to come back
+    private var stepsWaitingForConnection = 0
+    private var batchStatus = "Ready"
+    var statusText: String {
+        isRunning && stepsWaitingForConnection > 0 ? "Waiting for connection… (\(batchStatus))" : batchStatus
+    }
     private(set) var completedCount = 0
     private(set) var totalCount = 0
     private(set) var lastOutputDirectory: URL?
@@ -51,8 +56,13 @@ final class BatchWorkflow {
     private static let pollTimeout: TimeInterval = 3600
     /// Time between two status polls; tests shorten it
     var pollInterval: Duration = .seconds(2)
-    /// Consecutive failed status polls tolerated before the file fails
-    /// (about 30 s of an unreachable server at the 2 s interval)
+    /// First pause before a failed step is repeated (doubles per attempt);
+    /// tests shorten it
+    var retryDelay: Duration = .seconds(2)
+    /// Time between two checks whether an unreachable server is back
+    var reachabilityInterval: Duration = .seconds(5)
+    /// Consecutive failed status polls tolerated before the file fails. While
+    /// the server is unreachable no polls are made, so an outage counts once.
     static let maxConsecutivePollFailures = 15
 
     /// Whether a failed status poll can be retried. Transport errors and
@@ -128,8 +138,15 @@ final class BatchWorkflow {
         totalCount = files.count
         lastOutputDirectory = destination
 
+        // Keeps the Mac from idling to sleep (and App Nap away) mid-transfer
+        let activity = ProcessInfo.processInfo.beginActivity(
+            options: [.userInitiated, .idleSystemSleepDisabled],
+            reason: "Processing audio with Auphonic"
+        )
+
         runTask = Task {
             await run(files: files, destination: destination, process: process)
+            ProcessInfo.processInfo.endActivity(activity)
             isRunning = false
             onFinished?()
         }
@@ -137,7 +154,7 @@ final class BatchWorkflow {
 
     func cancel() {
         runTask?.cancel()
-        statusText = "Cancelled"
+        batchStatus = "Cancelled"
     }
 
     // MARK: - Run Loop
@@ -166,7 +183,7 @@ final class BatchWorkflow {
         for (index, file) in files.enumerated() {
             if Task.isCancelled { break }
 
-            statusText = "File \(index + 1) of \(files.count): \(file.fileName)"
+            batchStatus = "File \(index + 1) of \(files.count): \(file.fileName)"
 
             do {
                 try await process(index, file)
@@ -182,9 +199,9 @@ final class BatchWorkflow {
         }
 
         if Task.isCancelled {
-            statusText = "Cancelled after \(completedCount) of \(totalCount) files"
+            batchStatus = "Cancelled after \(completedCount) of \(totalCount) files"
         } else {
-            statusText = failures == 0
+            batchStatus = failures == 0
                 ? "Done — \(completedCount) file\(completedCount == 1 ? "" : "s") processed"
                 : "Done — \(failures) of \(totalCount) files failed"
         }
@@ -193,6 +210,72 @@ final class BatchWorkflow {
             title: Task.isCancelled ? "Batch Cancelled" : (failures == 0 ? "Batch Complete" : "Batch Finished with Errors"),
             body: statusText
         )
+    }
+
+    // MARK: - Retrying
+
+    /// Runs one step of a file against the API and repeats it when the
+    /// connection drops or the server has a temporary problem, showing `step`
+    /// as the file's status. Final errors and cancellation pass through.
+    private func retrying<T>(
+        _ step: String,
+        file: BatchFile,
+        operation: () async throws -> T
+    ) async throws -> T {
+        var attempt = 1
+        while true {
+            file.status = .processing(step)
+            do {
+                return try await operation()
+            } catch {
+                guard !Self.isCancellation(error), attempt < NetworkRetry.maxAttempts(for: error) else { throw error }
+                file.status = .processing("Connection problem, retrying…")
+                try await Task.sleep(for: NetworkRetry.delay(afterAttempt: attempt, base: retryDelay))
+                if NetworkRetry.isConnectionError(error) {
+                    try await waitUntilReachable(file: file)
+                }
+                attempt += 1
+            }
+        }
+    }
+
+    /// Returns once the server answers. Waits without a limit: the batch is
+    /// meant to continue by itself after an outage, and Cancel ends it anytime.
+    private func waitUntilReachable(file: BatchFile) async throws {
+        if await apiClient.isReachable() { return }
+        stepsWaitingForConnection += 1
+        defer { stepsWaitingForConnection -= 1 }
+        repeat {
+            file.status = .processing("Waiting for connection…")
+            try await Task.sleep(for: reachabilityInterval)
+        } while await !apiClient.isReachable()
+        try Task.checkCancellation()
+    }
+
+    /// Starts a production. When the answer to a start request got lost, the
+    /// production may be running already; starting it again could process
+    /// (and bill) it twice, so its status decides about a repetition.
+    private func startProduction(_ uuid: String, step: String, file: BatchFile) async throws {
+        var mayHaveStarted = false
+        try await retrying(step, file: file) {
+            if mayHaveStarted, try await apiClient.getProductionStatus(productionUuid: uuid).hasStarted { return }
+            mayHaveStarted = true
+            try await apiClient.startProduction(productionUuid: uuid)
+        }
+    }
+
+    /// Best effort: the output is already on disk, so this neither fails the
+    /// file nor waits out an outage, it only bridges short interruptions.
+    private func deleteFinishedProduction(_ uuid: String) async {
+        for attempt in 1...4 {
+            do {
+                try await apiClient.deleteProduction(uuid: uuid)
+                return
+            } catch {
+                guard !Self.isCancellation(error), attempt < min(4, NetworkRetry.maxAttempts(for: error)) else { return }
+                try? await Task.sleep(for: NetworkRetry.delay(afterAttempt: attempt, base: retryDelay))
+            }
+        }
     }
 
     // MARK: - Per File
@@ -265,9 +348,7 @@ final class BatchWorkflow {
 
         // Housekeeping: the output is safely on disk, remove the productions
         if deleteProductionsAfterDownload {
-            for uuid in productionUuids {
-                try? await apiClient.deleteProduction(uuid: uuid)   // best effort
-            }
+            for uuid in productionUuids { await deleteFinishedProduction(uuid) }
         }
 
         file.progress = 1
@@ -279,6 +360,9 @@ final class BatchWorkflow {
     /// One production per file: the file is uploaded as it is, Auphonic
     /// processes it and returns it in the configured output format, which is
     /// saved into the destination folder under the original base name.
+    ///
+    /// Videos upload only their audio track and get the processed audio
+    /// written back into a remuxed copy of the video (`VideoContainer`).
     private func processFileDirect(_ file: BatchFile, config: StandardModeConfig, destination: URL) async throws {
         file.status = .processing("Preparing…")
         file.progress = 0
@@ -287,7 +371,13 @@ final class BatchWorkflow {
         let source = file.url
         let needsTrim = maxUploadDuration.map { file.duration > $0 } ?? false
         var uploadFile = source
-        if needsTrim {
+        if file.isVideo {
+            file.status = .processing("Extracting audio…")
+            uploadFile = try await VideoContainer.extractAudio(
+                from: source,
+                maxDuration: needsTrim ? maxUploadDuration : nil
+            )
+        } else if needsTrim {
             let channels = Array(1...file.channelCount)
             let isFloat = file.isFloat
             let bitDepth = file.bitDepth
@@ -311,35 +401,48 @@ final class BatchWorkflow {
         try Task.checkCancellation()
         let title = source.deletingPathExtension().lastPathComponent
         let settings = config.productionSettings(for: file)
-        let uuid = try await apiClient.createProduction(
-            presetUuid: config.presetUuidForProduction,
-            manualSettings: settings,
-            title: title
-        )
+        let uuid = try await retrying("Preparing…", file: file) {
+            try await apiClient.createProduction(
+                presetUuid: config.presetUuidForProduction,
+                manualSettings: settings,
+                title: title
+            )
+        }
 
-        file.status = .processing("Uploading…")
-        try await apiClient.uploadFile(productionUuid: uuid, file: uploadFile) { progress in
-            Task { @MainActor in file.progress = 0.3 * progress }
+        try await retrying("Uploading…", file: file) {
+            try await apiClient.uploadFile(productionUuid: uuid, file: uploadFile) { progress in
+                Task { @MainActor in file.progress = 0.3 * progress }
+            }
         }
         try Task.checkCancellation()
-        try await apiClient.startProduction(productionUuid: uuid)
+        try await startProduction(uuid, step: "Starting…", file: file)
 
-        file.status = .processing("Processing…")
-        let outputUrl = try await pollForOutputURL(productionUuid: uuid, label: file.fileName)
+        let outputUrl = try await pollForOutputURL(
+            productionUuid: uuid, label: file.fileName, step: "Processing…", file: file)
 
-        file.status = .processing("Downloading…")
-        let downloaded = try await apiClient.downloadFile(from: outputUrl) { progress in
-            Task { @MainActor in file.progress = 0.8 + 0.15 * progress }
+        let downloaded = try await retrying("Downloading…", file: file) {
+            try await apiClient.downloadFile(from: outputUrl) { progress in
+                Task { @MainActor in file.progress = 0.8 + 0.15 * progress }
+            }
         }
         defer { try? FileManager.default.removeItem(at: downloaded) }
 
-        // With a preset in charge the format is only known from what the API
-        // actually sent; fall back to the source extension after that
         file.status = .processing("Writing output…")
-        let ext = config.outputFileExtension(for: file)
-            ?? (downloaded.pathExtension.isEmpty ? source.pathExtension : downloaded.pathExtension)
-        let outputURL = Self.resolveOutputURL(for: source, destination: destination, preferredExtension: ext)
-        try FileManager.default.copyItem(at: downloaded, to: outputURL)
+        let outputURL: URL
+        if file.isVideo {
+            // The video keeps its container; the processed audio replaces its audio track
+            outputURL = Self.resolveOutputURL(for: source, destination: destination)
+            try await VideoContainer.replaceAudio(in: source, with: downloaded, output: outputURL) { progress in
+                Task { @MainActor in file.progress = 0.95 + 0.05 * progress }
+            }
+        } else {
+            // With a preset in charge the format is only known from what the API
+            // actually sent; fall back to the source extension after that
+            let ext = config.outputFileExtension(for: file)
+                ?? (downloaded.pathExtension.isEmpty ? source.pathExtension : downloaded.pathExtension)
+            outputURL = Self.resolveOutputURL(for: source, destination: destination, preferredExtension: ext)
+            try FileManager.default.copyItem(at: downloaded, to: outputURL)
+        }
 
         if config.writeSettingsJson {
             var payload = settings
@@ -348,7 +451,7 @@ final class BatchWorkflow {
         }
 
         if deleteProductionsAfterDownload {
-            try? await apiClient.deleteProduction(uuid: uuid)   // best effort
+            await deleteFinishedProduction(uuid)
         }
 
         file.progress = 1
@@ -426,30 +529,34 @@ final class BatchWorkflow {
         // 2. Create the production
         try Task.checkCancellation()
         file.progress = 0.1
-        file.status = .processing("Creating multitrack production…")
         let title = file.url.deletingPathExtension().lastPathComponent
-        let productionUuid = try await apiClient.createMultitrackProduction(
-            trackIds: trackIdsByChannel.map(\.trackId),
-            trackAlgorithms: config.multitrackTrackAlgorithms,
-            masterAlgorithms: config.masterOptions.getSettings(),
-            outputFiles: config.multitrackOutputFiles(bitDepth: file.bitDepth),
-            title: title
-        )
+        let productionUuid = try await retrying("Creating multitrack production…", file: file) {
+            try await apiClient.createMultitrackProduction(
+                trackIds: trackIdsByChannel.map(\.trackId),
+                trackAlgorithms: config.multitrackTrackAlgorithms,
+                masterAlgorithms: config.masterOptions.getSettings(),
+                outputFiles: config.multitrackOutputFiles(bitDepth: file.bitDepth),
+                title: title
+            )
+        }
 
         // 3. Upload all tracks in one request, then start
-        file.status = .processing("Uploading \(uploads.count) tracks…")
-        try await apiClient.uploadFiles(productionUuid: productionUuid, files: uploads) { [weak self] fraction in
-            Task { @MainActor [weak self] in
-                guard self?.isRunning == true else { return }
-                file.progress = 0.1 + fraction * 0.35
+        try await retrying("Uploading \(uploads.count) tracks…", file: file) {
+            try await apiClient.uploadFiles(productionUuid: productionUuid, files: uploads) { [weak self] fraction in
+                Task { @MainActor [weak self] in
+                    guard self?.isRunning == true else { return }
+                    file.progress = 0.1 + fraction * 0.35
+                }
             }
         }
         try Task.checkCancellation()
-        try await apiClient.startProduction(productionUuid: productionUuid)
+        try await startProduction(productionUuid, step: "Starting multitrack production…", file: file)
 
         // 4. Poll
-        file.status = .processing("Processing multitrack production…")
-        let status = try await pollUntilDone(productionUuid: productionUuid, label: "multitrack production") { progress in
+        let status = try await pollUntilDone(
+            productionUuid: productionUuid, label: "multitrack production",
+            step: "Processing multitrack production…", file: file
+        ) { progress in
             file.progress = 0.45 + progress * 0.4
         }
 
@@ -458,15 +565,17 @@ final class BatchWorkflow {
             throw AuphonicAPIClient.APIError.decodingError("Production returned no individual tracks")
         }
 
-        file.status = .processing("Downloading tracks…")
-        let archive = try await apiClient.downloadFile(from: tracksFile.downloadUrl)
+        let archive = try await retrying("Downloading tracks…", file: file) {
+            try await apiClient.downloadFile(from: tracksFile.downloadUrl)
+        }
         tempFiles.append(archive)
 
         var mixdownFile: URL?
         if config.downloadMixdown,
            let mixdown = status.outputFiles.first(where: { !$0.isTracksArchive }) {
-            file.status = .processing("Downloading mixdown…")
-            let downloaded = try await apiClient.downloadFile(from: mixdown.downloadUrl)
+            let downloaded = try await retrying("Downloading mixdown…", file: file) {
+                try await apiClient.downloadFile(from: mixdown.downloadUrl)
+            }
             tempFiles.append(downloaded)
             mixdownFile = downloaded
         }
@@ -520,7 +629,7 @@ final class BatchWorkflow {
         }
 
         if deleteProductionsAfterDownload {
-            try? await apiClient.deleteProduction(uuid: productionUuid)
+            await deleteFinishedProduction(productionUuid)
         }
 
         file.progress = 1
@@ -625,25 +734,29 @@ final class BatchWorkflow {
             // 2. Create production
             try Task.checkCancellation()
             let title = "\(file.url.deletingPathExtension().lastPathComponent) \(job.label)"
-            let uuid = try await apiClient.createProduction(
-                presetUuid: config.presetUuidForJob(job),
-                manualSettings: config.settingsForJob(job, bitDepth: file.bitDepth),
-                title: title
-            )
+            let uuid = try await retrying("Preparing \(job.label)…", file: file) {
+                try await apiClient.createProduction(
+                    presetUuid: config.presetUuidForJob(job),
+                    manualSettings: config.settingsForJob(job, bitDepth: file.bitDepth),
+                    title: title
+                )
+            }
 
             // 3. Upload + start
-            file.status = .processing("Uploading \(job.label)…")
-            try await apiClient.uploadFile(productionUuid: uuid, file: uploadFile)
+            try await retrying("Uploading \(job.label)…", file: file) {
+                try await apiClient.uploadFile(productionUuid: uuid, file: uploadFile)
+            }
             try Task.checkCancellation()
-            try await apiClient.startProduction(productionUuid: uuid)
+            try await startProduction(uuid, step: "Starting \(job.label)…", file: file)
 
             // 4. Poll until done
-            file.status = .processing("Processing \(job.label)…")
-            let outputUrl = try await pollForOutputURL(productionUuid: uuid, label: job.label)
+            let outputUrl = try await pollForOutputURL(
+                productionUuid: uuid, label: job.label, step: "Processing \(job.label)…", file: file)
 
             // 5. Download
-            file.status = .processing("Downloading \(job.label)…")
-            let downloaded = try await apiClient.downloadFile(from: outputUrl)
+            let downloaded = try await retrying("Downloading \(job.label)…", file: file) {
+                try await apiClient.downloadFile(from: outputUrl)
+            }
             registerScratch(downloaded)
 
             return (job: job, downloaded: downloaded, productionUuid: uuid)
@@ -654,13 +767,18 @@ final class BatchWorkflow {
 
     /// Polls a production every `pollInterval` until it is done, and returns
     /// its final status. `label` names the production in error messages;
-    /// `onProgress` receives Auphonic's 0…1 progress after each poll.
+    /// `step` is the file's status text meanwhile; `onProgress` receives
+    /// Auphonic's 0…1 progress after each poll. An outage only pauses the
+    /// polling: the production keeps running on Auphonic's side.
     private func pollUntilDone(
         productionUuid: String,
         label: String,
+        step: String,
+        file: BatchFile,
         onProgress: ((Double) -> Void)? = nil
     ) async throws -> ProductionStatus {
-        let deadline = Date().addingTimeInterval(Self.pollTimeout)
+        file.status = .processing(step)
+        var deadline = Date().addingTimeInterval(Self.pollTimeout)
         var failures = PollFailures()
 
         while Date() < deadline {
@@ -671,7 +789,14 @@ final class BatchWorkflow {
                 status = try await apiClient.getProductionStatus(productionUuid: productionUuid)
                 failures.reset()
             } catch {
+                if Self.isCancellation(error) { throw error }
                 try failures.record(error)   // transient: keep polling
+                if NetworkRetry.isConnectionError(error) {
+                    let outageStart = Date()
+                    try await waitUntilReachable(file: file)
+                    deadline += Date().timeIntervalSince(outageStart)
+                    file.status = .processing(step)
+                }
                 continue
             }
 
@@ -687,8 +812,10 @@ final class BatchWorkflow {
 
     /// Singletrack productions deliver one output file; its URL is what the
     /// download step needs.
-    private func pollForOutputURL(productionUuid: String, label: String) async throws -> String {
-        let status = try await pollUntilDone(productionUuid: productionUuid, label: label)
+    private func pollForOutputURL(
+        productionUuid: String, label: String, step: String, file: BatchFile
+    ) async throws -> String {
+        let status = try await pollUntilDone(productionUuid: productionUuid, label: label, step: step, file: file)
         guard !status.outputFileUrl.isEmpty else {
             throw AuphonicAPIClient.APIError.decodingError("No output file URL for \(label)")
         }

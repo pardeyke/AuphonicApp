@@ -52,6 +52,21 @@ final class MockAuphonicAPI: AuphonicAPI {
     /// one file run concurrently, so their production ids are not stable.
     var downloadContentByTitle: [String: Data] = [:]
 
+    /// Errors thrown by the next calls of a step, first one first
+    var createErrors: [Error] = []
+    var uploadErrors: [Error] = []
+    var startErrors: [Error] = []
+    var downloadErrors: [Error] = []
+    var deleteErrors: [Error] = []
+    /// A failing start request still reaches the server; only its answer is lost
+    var startArrivesDespiteError = false
+    /// How many reachability checks find the server unreachable
+    var unreachableChecks = 0
+    private(set) var reachabilityChecks = 0
+    private(set) var uploadAttempts = 0
+    private(set) var startRequests = 0
+    private(set) var downloadAttempts = 0
+
     func production(_ uuid: String) -> Production? { productions.first { $0.uuid == uuid } }
 
     static func singletrackOutputURL(_ uuid: String) -> String { "mock://\(uuid)/output.wav" }
@@ -61,6 +76,7 @@ final class MockAuphonicAPI: AuphonicAPI {
     // MARK: AuphonicAPI
 
     func createProduction(presetUuid: String, manualSettings: [String: Any], title: String) async throws -> String {
+        if !createErrors.isEmpty { throw createErrors.removeFirst() }
         let uuid = "prod-\(productions.count + 1)"
         productions.append(Production(uuid: uuid, title: title, presetUuid: presetUuid, settings: manualSettings,
                                       isMultitrack: false, trackIds: [], outputFiles: []))
@@ -69,6 +85,7 @@ final class MockAuphonicAPI: AuphonicAPI {
 
     func createMultitrackProduction(trackIds: [String], trackAlgorithms: [String: [String: Any]],
                                     masterAlgorithms: [String: Any], outputFiles: [[String: Any]], title: String) async throws -> String {
+        if !createErrors.isEmpty { throw createErrors.removeFirst() }
         let uuid = "prod-\(productions.count + 1)"
         productions.append(Production(uuid: uuid, title: title, presetUuid: "",
                                       settings: ["algorithms": masterAlgorithms, "tracks": trackAlgorithms],
@@ -79,6 +96,8 @@ final class MockAuphonicAPI: AuphonicAPI {
     func uploadFiles(productionUuid: String, files: [(fieldName: String, file: URL)],
                      onProgress: (@Sendable (Double) -> Void)?) async throws {
         guard let production = production(productionUuid) else { throw AuphonicAPIClient.APIError.httpError(404, "no such production") }
+        uploadAttempts += 1
+        if !uploadErrors.isEmpty { throw uploadErrors.removeFirst() }
         for entry in files {
             let channels = (try? AVAudioFile(forReading: entry.file)).map { Int($0.fileFormat.channelCount) } ?? 0
             production.uploads.append(Upload(fieldName: entry.fieldName, file: entry.file,
@@ -88,6 +107,11 @@ final class MockAuphonicAPI: AuphonicAPI {
     }
 
     func startProduction(productionUuid: String) async throws {
+        startRequests += 1
+        if !startErrors.isEmpty {
+            if startArrivesDespiteError { production(productionUuid)?.started = true }
+            throw startErrors.removeFirst()
+        }
         production(productionUuid)?.started = true
     }
 
@@ -102,6 +126,10 @@ final class MockAuphonicAPI: AuphonicAPI {
         if let message = failProcessingWith {
             return ProductionStatus(statusCode: 2, statusString: "Error", progress: 0, errorMessage: message,
                                     outputFileUrl: "", uuid: productionUuid)
+        }
+        guard production.started else {
+            return ProductionStatus(statusCode: 10, statusString: "Production Not Started Yet", progress: 0,
+                                    errorMessage: "", outputFileUrl: "", uuid: productionUuid)
         }
         guard production.polls >= pollsUntilDone else {
             return ProductionStatus(statusCode: 4, statusString: "Audio Processing", progress: 0.5, errorMessage: "",
@@ -121,6 +149,8 @@ final class MockAuphonicAPI: AuphonicAPI {
     }
 
     func downloadFile(from urlString: String, onProgress: (@Sendable (Double) -> Void)?) async throws -> URL {
+        downloadAttempts += 1
+        if !downloadErrors.isEmpty { throw downloadErrors.removeFirst() }
         let byTitle = productions.first { Self.singletrackOutputURL($0.uuid) == urlString }
             .flatMap { downloadContentByTitle[$0.title] }
         guard let data = byTitle ?? downloadContent[urlString] else {
@@ -137,6 +167,14 @@ final class MockAuphonicAPI: AuphonicAPI {
     }
 
     func deleteProduction(uuid: String) async throws {
+        if !deleteErrors.isEmpty { throw deleteErrors.removeFirst() }
         deleted.append(uuid)
+    }
+
+    func isReachable() async -> Bool {
+        reachabilityChecks += 1
+        guard unreachableChecks > 0 else { return true }
+        unreachableChecks -= 1
+        return false
     }
 }

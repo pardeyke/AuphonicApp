@@ -70,6 +70,11 @@ struct ProductionStatus {
     static let errorStatusCodes: Set<Int> = [2, 9, 11, 98]
     static let processingStatusCodes: Set<Int> = [4, 5, 6, 7, 8, 12, 13, 14, 15]
 
+    /// States a production only reaches after it was started. Used to find out
+    /// whether a start request whose answer got lost arrived after all.
+    static let startedStatusCodes: Set<Int> = [1, 2, 3, 4, 5, 6, 7, 8, 13, 14]
+    var hasStarted: Bool { Self.startedStatusCodes.contains(statusCode) }
+
     var isDone: Bool { statusCode == 3 }
     var isError: Bool { Self.errorStatusCodes.contains(statusCode) }
     var isProcessing: Bool { Self.processingStatusCodes.contains(statusCode) }

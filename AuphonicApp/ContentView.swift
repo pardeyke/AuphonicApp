@@ -125,13 +125,30 @@ struct ContentView: View {
         .onAppear {
             guard spaceBarMonitor == nil else { return }
             spaceBarMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
+                let responder = NSApp.keyWindow?.firstResponder
                 // Space bar, not in a text field
-                if event.keyCode == 49,
-                   !(NSApp.keyWindow?.firstResponder is NSTextView) {
+                if event.keyCode == 49, !(responder is NSTextView) {
                     if viewModel.audioPlayer.hasOriginal {
                         viewModel.audioPlayer.togglePlayPause()
                         return nil // consume the event
                     }
+                }
+                // Up/down arrows step through the sidebar — unless a text field
+                // or a control that steps with the arrows (slider, stepper,
+                // table) has keyboard focus. Arrow events always carry the
+                // function and numeric-pad flags, so only real modifiers count.
+                let isArrowKey = event.keyCode == 125 || event.keyCode == 126
+                let realModifiers: NSEvent.ModifierFlags = [.command, .option, .control, .shift]
+                let responderStepsWithArrows = responder is NSTextView
+                    || responder is NSSlider
+                    || responder is NSStepper
+                    || responder is NSTableView
+                if isArrowKey,
+                   event.modifierFlags.intersection(realModifiers).isEmpty,
+                   !responderStepsWithArrows,
+                   !viewModel.batchFiles.isEmpty {
+                    viewModel.selectAdjacentFile(offset: event.keyCode == 125 ? 1 : -1)
+                    return nil
                 }
                 return event
             }
@@ -189,6 +206,7 @@ struct ContentView: View {
                 config: viewModel.standardConfig,
                 presets: viewModel.presets,
                 fileCount: viewModel.batchFiles.count,
+                videoCount: viewModel.batchFiles.filter(\.isVideo).count,
                 onChange: { viewModel.standardConfig.presetModified = true },
                 onSavePreset: { viewModel.showingSavePreset = true }
             )
