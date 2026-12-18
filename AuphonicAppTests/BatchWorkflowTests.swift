@@ -277,6 +277,48 @@ struct BatchWorkflowTests {
         #expect(scene.api.production("prod-1")?.polls == 4)
     }
 
+    // MARK: Progress
+
+    @Test func progressMovesDuringTheUpload() async throws {
+        // Standard mode: the upload is the first 30 % of a file
+        var scene = Scene()
+        let first = try scene.take(named: "a.wav", channels: 1) { _ in 0.3 }
+        let second = try scene.take(named: "b.wav", channels: 1) { _ in 0.3 }
+        scene.api.downloadContent[MockAuphonicAPI.singletrackOutputURL("prod-1")] = try processedMono(0.6)
+        scene.api.downloadContent[MockAuphonicAPI.singletrackOutputURL("prod-2")] = try processedMono(0.6)
+        var seen: [(file: Double, overall: Double)] = []
+        let workflow = scene.workflow
+        scene.api.midUpload = { seen.append((first.progress + second.progress, workflow.overallProgress)) }
+        let config = StandardModeConfig()
+        config.options.levelerEnabled = true
+        workflow.start(files: [first, second], config: config, destination: scene.destination)
+        await scene.waitUntilFinished()
+        #expect(seen.count == 2)
+        if seen.count == 2 {
+            #expect(abs(seen[0].file - 0.15) < 0.001)
+            #expect(abs(seen[0].overall - 0.075) < 0.001)
+            #expect(abs(seen[1].file - 1.15) < 0.001)       // first file done, second half uploaded
+            #expect(abs(seen[1].overall - 0.575) < 0.001)
+        }
+        #expect(workflow.overallProgress == -1)
+        scene.tearDown()
+
+        // Singletrack: every channel's upload counts
+        scene = Scene()
+        let take = try scene.take(named: "take.wav", channels: 2) { _ in 0.2 }
+        scene.api.downloadContentByTitle["take Ch 1"] = try processedMono(0.7)
+        scene.api.downloadContentByTitle["take Ch 2"] = try processedMono(-0.5)
+        var during: [Double] = []
+        scene.api.midUpload = { during.append(take.progress) }
+        scene.workflow.start(groups: singletrackGroup(for: take) { $0.sharedOptions.levelerEnabled = true },
+                             destination: scene.destination)
+        await scene.waitUntilFinished()
+        #expect(take.progress == 1)
+        #expect(during.count == 2)
+        #expect(during.allSatisfy { $0 > 0 && $0 < 0.9 })
+        scene.tearDown()
+    }
+
     // MARK: Upload format
 
     @Test func flacUploadInEveryPath() async throws {

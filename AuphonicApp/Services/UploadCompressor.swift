@@ -16,11 +16,14 @@ nonisolated enum UploadCompressor {
     /// should be uploaded as it is: already compressed, a format FLAC cannot
     /// hold exactly, peaks above full scale, or no smaller as FLAC. Only
     /// cancellation and failures to open the source are thrown.
-    static func flacCopy(of source: URL, named name: String? = nil) throws -> URL? {
+    static func flacCopy(
+        of source: URL, named name: String? = nil,
+        in parent: URL = FileManager.default.temporaryDirectory
+    ) throws -> URL? {
         let input = try AVAudioFile(forReading: source)
         guard let bitDepth = flacBitDepth(for: input.fileFormat) else { return nil }
 
-        let directory = FileManager.default.temporaryDirectory
+        let directory = parent
             .appendingPathComponent("auphonic_flac_\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         let output = directory

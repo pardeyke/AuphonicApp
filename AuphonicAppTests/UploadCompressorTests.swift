@@ -64,10 +64,13 @@ struct UploadCompressorTests {
     @Test func peaksAboveFullScaleAreLeftAlone() throws {
         let wav = try makeTake(channels: 1, bitDepth: 32, isFloat: true, peak: 1.5)
         defer { try? FileManager.default.removeItem(at: wav) }
-        #expect(try UploadCompressor.flacCopy(of: wav) == nil)
-        let leftovers = try FileManager.default.contentsOfDirectory(atPath: FileManager.default.temporaryDirectory.path)
-            .filter { $0.hasPrefix("auphonic_flac_") }
-        #expect(leftovers.isEmpty)
+        // A folder of its own: other tests convert in the shared one meanwhile
+        let parent = FileManager.default.temporaryDirectory
+            .appendingPathComponent("flac_test_\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: parent) }
+        #expect(try UploadCompressor.flacCopy(of: wav, in: parent) == nil)
+        #expect(try FileManager.default.contentsOfDirectory(atPath: parent.path).isEmpty)
     }
 
     @Test func formatsFlacCannotHoldExactlyAreLeftAlone() throws {
